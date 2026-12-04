@@ -1,0 +1,51 @@
+From d3ea2f0c9d526953bc176d3d9ce202bce444737e Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 18:35:10 +0100
+Subject: [PATCH 24/47] ARM: dts: samsung: exynos5420-v1a-wifi: fix SDIO WLAN
+ hangs
+
+- mmc_1: fifo-mode (PIO); the IDMAC wedges on brcmfmac CMD53 transfers
+  and scans/connects time out forever after the first few events.
+- mmc_1: SDR50 instead of SDR104 (the verified configuration).
+- wifi host-wake: IRQ_TYPE_LEVEL_HIGH like stock (HIGHLEVEL + pull-down)
+  instead of the common dtsi falling edge.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index 6052ef39a..6851dadcb 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -239,7 +239,14 @@ &magnetometer {
+ };
+ 
+ &mmc_1 {
+-	sd-uhs-sdr104;
++	/* SDR50 is what was verified with PIO; SDR104 untested since then */
++	sd-uhs-sdr50;
++	/*
++	 * IDMAC never signals completion on some brcmfmac CMD53 transfers
++	 * (all bytes moved, DTO seen, descriptors still waiting) and the
++	 * request hangs forever; PIO through the FIFO avoids it.
++	 */
++	fifo-mode;
+ };
+ 
+ &mmc_2 {
+@@ -264,6 +271,12 @@ &tsp_sw3_2v8 {
+ 
+ &wifi {
+ 	compatible = "brcm,bcm4354-fmac", "brcm,bcm4329-fmac";
++	/*
++	 * Stock: IORESOURCE_IRQ_HIGHLEVEL with a pull-down. brcmfmac programs
++	 * the host-wake polarity active-high only for a high trigger, so the
++	 * falling edge from the common dtsi made it active-low. Match stock.
++	 */
++	interrupts = <0 IRQ_TYPE_LEVEL_HIGH>;
+ };
+ 
+ &pinctrl_0 {

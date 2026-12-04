@@ -1,0 +1,169 @@
+From 329d3337580cd82309894d5687a6800eacfaa7aa Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 18:33:07 +0100
+Subject: [PATCH 40/47] ARM: dts: chagall-lte: charger, fuel gauge and
+ touchscreen
+
+MAX77888 IF-PMIC (MUIC + charger) on hsi2c_9 and the MAX17050 fuel gauge
+on bit-banged I2C like on the SM-P900 (chagall: 7900 mAh, 4.35 V float as
+the vendor kernel), Synaptics S5710 RMI4 touchscreen on i2c_0 (GPX1(6),
+LDO24/LDO32, x/y inverted). DWC3 stays peripheral, so the MUIC connector
+has no graph to the controller.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    | 143 ++++++++++++++++++
+ 1 file changed, 143 insertions(+)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index 9bd0a0ed9..78007b8e5 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -321,3 +321,146 @@ psr_te: psr-te-pins {
+ 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+ 	};
+ };
++
++/*
++ * Power: MAX77888 IF-PMIC (MUIC + charger) on hsi2c_9 and a MAX17050 fuel
++ * gauge on bit-banged I2C, both like the SM-P900 (vendor
++ * board-universal5420-mfd.c / board-lt03-battery.c).
++ */
++/ {
++	battery: battery {
++		compatible = "simple-battery";
++		/* 7900 mAh */
++		charge-full-design-microamp-hours = <7900000>;
++		constant-charge-current-max-microamp = <2000000>;
++	};
++
++	i2c_fuel: i2c-18 {
++		compatible = "i2c-gpio";
++		pinctrl-names = "default";
++		pinctrl-0 = <&i2c18_gpio_bus>;
++		sda-gpios = <&gpb0 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpb0 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		fuel-gauge@36 {
++			compatible = "maxim,max17050";
++			reg = <0x36>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&fuel_alert_irq>;
++			interrupt-parent = <&gpx1>;
++			interrupts = <5 IRQ_TYPE_EDGE_BOTH>;
++			power-supplies = <&charger>;
++			maxim,rsns-microohm = <10000>;
++			maxim,over-heat-temp = <600>;
++			maxim,over-volt = <4300>;
++		};
++	};
++};
++
++&hsi2c_9 {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	pmic@66 {
++		compatible = "maxim,max77888";
++		reg = <0x66>;
++		interrupt-parent = <&gpx1>;
++		interrupts = <4 IRQ_TYPE_LEVEL_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&max77888_irq>;
++
++		muic {
++			compatible = "maxim,max77693-muic";
++			maxim,safeout-for-usb;
++
++			/* DWC3 stays a peripheral: no graph to the controller */
++			usb_connector: connector {
++				compatible = "samsung,usb-connector-11pin",
++					     "usb-b-connector";
++				label = "micro-USB";
++				type = "micro";
++			};
++		};
++
++		charger: charger {
++			compatible = "maxim,max77888-charger";
++			monitored-battery = <&battery>;
++			maxim,usb-connector = <&usb_connector>;
++			maxim,constant-microvolt = <4350000>;
++			maxim,min-system-microvolt = <3600000>;
++			maxim,thermal-regulation-celsius = <70>;
++			maxim,battery-overcurrent-microamp = <3500000>;
++			maxim,charge-input-threshold-microvolt = <4300000>;
++		};
++	};
++};
++
++/* Synaptics S5710 touchscreen (vendor board-chagall-input.c) */
++&i2c_0 {
++	samsung,i2c-max-bus-freq = <400000>;
++	status = "okay";
++
++	touchscreen@20 {
++		compatible = "syna,rmi4-i2c";
++		reg = <0x20>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		interrupt-parent = <&gpx1>;
++		interrupts = <6 IRQ_TYPE_LEVEL_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touch_irq>;
++		vdd-supply = <&ldo24_reg>;	/* TSP 3.3 V */
++		vio-supply = <&ldo32_reg>;	/* TSP 1.8 V */
++		syna,startup-delay-ms = <100>;
++
++		rmi4-f01@1 {
++			reg = <0x1>;
++			syna,nosleep-mode = <1>;
++		};
++
++		rmi4-f11@11 {
++			reg = <0x11>;
++			touchscreen-inverted-x;
++			touchscreen-inverted-y;
++			syna,sensor-type = <1>;
++		};
++
++		rmi4-f12@12 {
++			reg = <0x12>;
++			touchscreen-inverted-x;
++			touchscreen-inverted-y;
++			syna,sensor-type = <1>;
++		};
++	};
++};
++
++&pinctrl_0 {
++	max77888_irq: max77888-irq-pins {
++		samsung,pins = "gpx1-4";
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++
++	fuel_alert_irq: fuel-alert-irq-pins {
++		samsung,pins = "gpx1-5";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++
++	touch_irq: touch-irq-pins {
++		samsung,pins = "gpx1-6";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++};
++
++&pinctrl_3 {
++	i2c18_gpio_bus: i2c18-gpio-bus-pins {
++		samsung,pins = "gpb0-3", "gpb0-4";
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
++	};
++};

@@ -1,0 +1,87 @@
+From 671a29f54dcdf19394f38f76087dbf2d66a71d06 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 21:07:03 +0100
+Subject: [PATCH 27/47] drm/exynos: fimd: optional samsung,num-windows to limit
+ planes
+
+Let a board limit how many FIMD hardware windows are exposed as DRM
+planes. On the SM-P900 (2560x1600) HWC otherwise stacks up to four
+overlapping full-width layers (e.g. Settings two-pane + full-screen
+client target + taskbar) and the overlay FIFOs underrun while the
+screen is static. Default stays WINDOWS_NR.
+
+v1a: primary + 2 overlays. Static Settings: 20-33 underruns/8 s -> 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts |  9 +++++++++
+ drivers/gpu/drm/exynos/exynos_drm_fimd.c          | 14 +++++++++++++-
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index 9d72b8bfa..c7c41fb3e 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -238,6 +238,15 @@ &magnetometer {
+ 	vdd-supply = <&ldo34_reg>;
+ };
+ 
++&fimd {
++	/*
++	 * Primary + 2 overlays. With all 5 windows HWC stacks 4 full-width
++	 * layers (e.g. Settings panes + full-screen client target + taskbar)
++	 * and the overlay FIFOs underrun; extra layers go to the GPU.
++	 */
++	samsung,num-windows = <3>;
++};
++
+ &mmc_0 {
+ 	/*
+ 	 * Samsung BWBC3R eMMC: across a reboot after CMD5 sleep it drops the
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index 205c238cc..14b3fe607 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -170,6 +170,7 @@ static struct fimd_driver_data exynos5420_fimd_driver_data = {
+ };
+ 
+ struct fimd_context {
++	unsigned int			num_windows;
+ 	struct device			*dev;
+ 	struct drm_device		*drm_dev;
+ 	void				*dma_priv;
+@@ -1118,7 +1119,8 @@ static int fimd_bind(struct device *dev, struct device *master, void *data)
+ 
+ 	ctx->drm_dev = drm_dev;
+ 
+-	for (i = 0; i < WINDOWS_NR; i++) {
++	/* only windows below num_windows are exposed as planes */
++	for (i = 0; i < ctx->num_windows; i++) {
+ 		if (ctx->driver_data->has_bgr_support) {
+ 			ctx->configs[i].pixel_formats = fimd_extended_formats;
+ 			ctx->configs[i].num_pixel_formats = ARRAY_SIZE(fimd_extended_formats);
+@@ -1184,6 +1186,7 @@ static int fimd_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct fimd_context *ctx;
+ 	struct device_node *i80_if_timings;
++	u32 num_win;
+ 	int ret;
+ 
+ 	if (!dev->of_node)
+@@ -1197,6 +1200,15 @@ static int fimd_probe(struct platform_device *pdev)
+ 	ctx->suspended = true;
+ 	ctx->driver_data = of_device_get_match_data(dev);
+ 
++	/*
++	 * Limit the windows exposed as planes. Every extra overlay window is
++	 * another full-width scanout stream; with 4 overlapping windows at
++	 * 2560x1600 the FIMD overlay FIFOs underrun on Exynos5420.
++	 */
++	ctx->num_windows = WINDOWS_NR;
++	if (!of_property_read_u32(dev->of_node, "samsung,num-windows", &num_win))
++		ctx->num_windows = clamp_t(u32, num_win, 1, WINDOWS_NR);
++
+ 	if (of_property_read_bool(dev->of_node, "samsung,invert-vden"))
+ 		ctx->vidcon1 |= VIDCON1_INV_VDEN;
+ 	if (of_property_read_bool(dev->of_node, "samsung,invert-vclk"))

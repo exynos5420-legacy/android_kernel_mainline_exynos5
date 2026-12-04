@@ -1,0 +1,47 @@
+From 22c135d404f9fd73c2c932cdc836bd582b8ae83e Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 05:14:54 +0100
+Subject: [PATCH 11/47] media: s5p-mfc: implement VIDIOC_TRY_DECODER_CMD
+
+The V4L2 stateful decoder spec requires TRY_DECODER_CMD for drain
+support detection; userspace (v4l2_codec2) refuses the decoder without it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../media/platform/samsung/s5p-mfc/s5p_mfc_dec.c  | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+index afd28beab..aa15f0939 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+@@ -853,6 +853,20 @@ static int vidioc_g_selection(struct file *file, void *priv,
+ 	return 0;
+ }
+ 
++static int vidioc_try_decoder_cmd(struct file *file, void *priv,
++				  struct v4l2_decoder_cmd *cmd)
++{
++	switch (cmd->cmd) {
++	case V4L2_DEC_CMD_STOP:
++		if (cmd->flags != 0)
++			return -EINVAL;
++		cmd->stop.pts = 0;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int vidioc_decoder_cmd(struct file *file, void *priv,
+ 			      struct v4l2_decoder_cmd *cmd)
+ {
+@@ -927,6 +941,7 @@ static const struct v4l2_ioctl_ops s5p_mfc_dec_ioctl_ops = {
+ 	.vidioc_streamon = vidioc_streamon,
+ 	.vidioc_streamoff = vidioc_streamoff,
+ 	.vidioc_g_selection = vidioc_g_selection,
++	.vidioc_try_decoder_cmd = vidioc_try_decoder_cmd,
+ 	.vidioc_decoder_cmd = vidioc_decoder_cmd,
+ 	.vidioc_subscribe_event = vidioc_subscribe_event,
+ 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,

@@ -1,0 +1,108 @@
+From 6195302df062db7bffc9e4d0d6804d70d2a42a23 Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 00:39:15 +0100
+Subject: [PATCH 08/47] ASoC: samsung: v1a_wm5102: UCM widget names, main mic
+ bias GPIO
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../boot/dts/samsung/exynos5420-v1a-wifi.dts  |  8 +++--
+ sound/soc/samsung/v1a_wm5102.c                | 36 +++++++++++++++++--
+ 2 files changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index f3065a892..010090cb8 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -136,9 +136,11 @@ sound {
+ 				"Speaker", "SPKOUTRN",
+ 				"Headphone", "HPOUT1L",
+ 				"Headphone", "HPOUT1R",
+-				"IN1L", "Main Mic",
+-				"IN1R", "Main Mic",
+-				"Main Mic", "MICBIAS1";
++				"IN1L", "Internal Mic",
++				"Internal Mic", "MICVDD",
++				"IN1R", "Headset Mic",
++				"Headset Mic", "MICBIAS1";
++		mic-bias-gpios = <&gpy7 6 GPIO_ACTIVE_HIGH>;
+ 	};
+ 
+ 	/* back/menu touchbutton backlight, downstream "key_led_3.3v" */
+diff --git a/sound/soc/samsung/v1a_wm5102.c b/sound/soc/samsung/v1a_wm5102.c
+index 29e30d03c..1789e00b4 100644
+--- a/sound/soc/samsung/v1a_wm5102.c
++++ b/sound/soc/samsung/v1a_wm5102.c
+@@ -9,6 +9,7 @@
+ // from SPKOUTL/R (OUT4), headphones from HPOUT1.
+ 
+ #include <linux/clk.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -23,6 +24,7 @@
+ 
+ struct v1a_priv {
+ 	struct snd_soc_component *codec;
++	struct gpio_desc *gpio_mic_bias;
+ 	unsigned int sysclk_rate;
+ 	bool sysclk_on;
+ };
+@@ -175,16 +177,40 @@ static int v1a_late_probe(struct snd_soc_card *card)
+ 	return v1a_start_sysclk(card);
+ }
+ 
++/* Main mic: MICVDD plus the board's external bias switch (MAINMIC_BIAS) */
++static int v1a_main_mic_bias(struct snd_soc_dapm_widget *w,
++			     struct snd_kcontrol *kcontrol, int event)
++{
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(w->dapm->card);
++
++	if (!priv->gpio_mic_bias)
++		return 0;
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		gpiod_set_value_cansleep(priv->gpio_mic_bias, 1);
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		gpiod_set_value_cansleep(priv->gpio_mic_bias, 0);
++		break;
++	}
++
++	return 0;
++}
++
++/* Names follow alsa-ucm-conf codecs/wm5102 */
+ static const struct snd_soc_dapm_widget v1a_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("Speaker", NULL),
+ 	SND_SOC_DAPM_HP("Headphone", NULL),
+-	SND_SOC_DAPM_MIC("Main Mic", NULL),
++	SND_SOC_DAPM_MIC("Internal Mic", v1a_main_mic_bias),
++	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+ };
+ 
+ static const struct snd_kcontrol_new v1a_controls[] = {
+ 	SOC_DAPM_PIN_SWITCH("Speaker"),
+ 	SOC_DAPM_PIN_SWITCH("Headphone"),
+-	SOC_DAPM_PIN_SWITCH("Main Mic"),
++	SOC_DAPM_PIN_SWITCH("Internal Mic"),
++	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+ };
+ 
+ SND_SOC_DAILINK_DEFS(aif1,
+@@ -229,6 +255,12 @@ static int v1a_audio_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	priv->sysclk_rate = 49152000;
+ 
++	priv->gpio_mic_bias = devm_gpiod_get_optional(dev, "mic-bias",
++						      GPIOD_OUT_LOW);
++	if (IS_ERR(priv->gpio_mic_bias))
++		return dev_err_probe(dev, PTR_ERR(priv->gpio_mic_bias),
++				     "Failed to get mic bias gpio\n");
++
+ 	card->dev = dev;
+ 	snd_soc_card_set_drvdata(card, priv);
+ 

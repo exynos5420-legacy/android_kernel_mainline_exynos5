@@ -1,0 +1,458 @@
+From c88a940340f3faaf5f9690408904ea704539a66d Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 00:25:11 +0100
+Subject: [PATCH 07/47] ASoC: samsung: add SM-P900 (v1a) WM5102 machine driver
+ and DT
+
+WM5102 on SPI2 (CS GPB1(2), IRQ GPX2(5), /RESET GPJ4(0), LDOENA
+GPG0(1)), MCLK1 = 24 MHz XXTI on PMU CLKOUT, MCLK2 = MAX77802 32k.
+Codec is the I2S clock provider into I2S0; FLL1 locks SYSCLK to
+MCLK1. Speakers on SPKOUTL/R, headphones on HPOUT1. Wiring from the
+downstream board-universal5420-audio-w.c / adonisuniv_wm5102.c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../boot/dts/samsung/exynos5420-v1a-wifi.dts  |  78 +++++
+ sound/soc/samsung/Kconfig                     |   9 +
+ sound/soc/samsung/Makefile                    |   2 +
+ sound/soc/samsung/v1a_wm5102.c                | 283 ++++++++++++++++++
+ 4 files changed, 372 insertions(+)
+ create mode 100644 sound/soc/samsung/v1a_wm5102.c
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index a9297885f..f3065a892 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -10,6 +10,7 @@
+ 
+ /dts-v1/;
+ #include "exynos5420-galaxy-tab-pro-common.dtsi"
++#include <dt-bindings/sound/samsung-i2s.h>
+ 
+ / {
+ 	model = "Samsung Galaxy Note Pro 12.2 WiFi based on Exynos5420";
+@@ -115,6 +116,31 @@ stylus_reg: stylus-regulator {
+ 		vin-supply = <&ldo3_reg>;
+ 	};
+ 
++	/* WM5102 class-D speaker supply is the battery rail */
++	vbat_reg: regulator-vbat {
++		compatible = "regulator-fixed";
++		regulator-name = "VBAT";
++		regulator-min-microvolt = <3800000>;
++		regulator-max-microvolt = <3800000>;
++		regulator-always-on;
++	};
++
++	sound {
++		compatible = "samsung,v1a-wm5102-audio";
++		model = "V1A-WM5102";
++		samsung,i2s-controller = <&i2s0>;
++		samsung,audio-codec = <&wm5102>;
++		audio-routing = "Speaker", "SPKOUTLP",
++				"Speaker", "SPKOUTLN",
++				"Speaker", "SPKOUTRP",
++				"Speaker", "SPKOUTRN",
++				"Headphone", "HPOUT1L",
++				"Headphone", "HPOUT1R",
++				"IN1L", "Main Mic",
++				"IN1R", "Main Mic",
++				"Main Mic", "MICBIAS1";
++	};
++
+ 	/* back/menu touchbutton backlight, downstream "key_led_3.3v" */
+ 	led-touchkey {
+ 		compatible = "regulator-led";
+@@ -225,6 +251,12 @@ &wifi {
+ };
+ 
+ &pinctrl_0 {
++	codec_irq: codec-irq-pins {
++		samsung,pins = "gpx2-5";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++
+ 	stylus_insert: stylus-insert-pins {
+ 		samsung,pins = "gpx0-0";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+@@ -281,3 +313,49 @@ &ldo23_reg {
+ 	regulator-min-microvolt = <3000000>;
+ 	regulator-max-microvolt = <3000000>;
+ };
++
++&i2s0 {
++	assigned-clocks = <&i2s0 CLK_I2S_RCLK_SRC>;
++	assigned-clock-parents = <&clock_audss EXYNOS_I2S_BUS>;
++	status = "okay";
++};
++
++/* WM5102 on SPI2 (downstream bus_num 2, CS GPB1(2), 10 MHz, mode 0) */
++&spi_2 {
++	cs-gpios = <&gpb1 2 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	wm5102: audio-codec@0 {
++		compatible = "wlf,wm5102";
++		reg = <0>;
++		spi-max-frequency = <10000000>;
++
++		interrupt-parent = <&gpx2>;
++		interrupts = <5 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++		gpio-controller;
++		#gpio-cells = <2>;
++		#sound-dai-cells = <1>;
++
++		reset-gpios = <&gpj4 0 GPIO_ACTIVE_HIGH>;
++		wlf,ldoena = <&gpg0 1 GPIO_ACTIVE_HIGH>;
++
++		/* MCLK1: 24 MHz XXTI on the PMU CLKOUT pin, MCLK2: PMIC 32 kHz */
++		clocks = <&pmu_system_controller 0>,
++			 <&max77802 MAX77802_CLK_32K_AP>;
++		clock-names = "mclk1", "mclk2";
++
++		AVDD-supply = <&ldo3_reg>;
++		LDOVDD-supply = <&ldo3_reg>;
++		DBVDD1-supply = <&ldo3_reg>;
++		DBVDD2-supply = <&ldo3_reg>;
++		DBVDD3-supply = <&ldo3_reg>;
++		CPVDD-supply = <&ldo3_reg>;
++		SPKVDDL-supply = <&vbat_reg>;
++		SPKVDDR-supply = <&vbat_reg>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&codec_irq>;
++	};
++};
+diff --git a/sound/soc/samsung/Kconfig b/sound/soc/samsung/Kconfig
+index d4e718fdd..d014348b6 100644
+--- a/sound/soc/samsung/Kconfig
++++ b/sound/soc/samsung/Kconfig
+@@ -115,6 +115,15 @@ config SND_SOC_ARNDALE
+ 	select MFD_WM8994
+ 	select SND_SOC_WM8994
+ 
++config SND_SOC_SAMSUNG_V1A_WM5102
++	tristate "SoC I2S Audio support for WM5102 on the Galaxy Note Pro 12.2"
++	depends on SND_SOC_SAMSUNG && MFD_ARIZONA && MFD_WM5102 && SPI_MASTER
++	select SND_SOC_WM5102
++	select SND_SAMSUNG_I2S
++	help
++	  Say Y if you want to add support for SoC audio on the Samsung
++	  Galaxy Note Pro 12.2 (SM-P900, v1a) with the WM5102 codec.
++
+ config SND_SOC_SAMSUNG_TM2_WM5110
+ 	tristate "SoC I2S Audio support for WM5110 on TM2 board"
+ 	depends on SND_SOC_SAMSUNG && MFD_ARIZONA && MFD_WM5110 && I2C && SPI_MASTER
+diff --git a/sound/soc/samsung/Makefile b/sound/soc/samsung/Makefile
+index a8fc4ae6c..968b4ca07 100644
+--- a/sound/soc/samsung/Makefile
++++ b/sound/soc/samsung/Makefile
+@@ -25,6 +25,7 @@ snd-soc-bells-y := bells.o
+ snd-soc-odroid-y := odroid.o
+ snd-soc-arndale-y := arndale.o
+ snd-soc-tm2-wm5110-y := tm2_wm5110.o
++snd-soc-v1a-wm5102-y := v1a_wm5102.o
+ snd-soc-aries-wm8994-y := aries_wm8994.o
+ snd-soc-midas-wm1811-y := midas_wm1811.o
+ snd-soc-nexus10-manta-wm1811-y := nexus10_manta_wm1811.o
+@@ -41,6 +42,7 @@ obj-$(CONFIG_SND_SOC_BELLS) += snd-soc-bells.o
+ obj-$(CONFIG_SND_SOC_ODROID) += snd-soc-odroid.o
+ obj-$(CONFIG_SND_SOC_ARNDALE) += snd-soc-arndale.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_TM2_WM5110) += snd-soc-tm2-wm5110.o
++obj-$(CONFIG_SND_SOC_SAMSUNG_V1A_WM5102) += snd-soc-v1a-wm5102.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_ARIES_WM8994) += snd-soc-aries-wm8994.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_MIDAS_WM1811) += snd-soc-midas-wm1811.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_NEXUS10_MANTA_WM1811) += snd-soc-nexus10-manta-wm1811.o
+diff --git a/sound/soc/samsung/v1a_wm5102.c b/sound/soc/samsung/v1a_wm5102.c
+new file mode 100644
+index 000000000..29e30d03c
+--- /dev/null
++++ b/sound/soc/samsung/v1a_wm5102.c
+@@ -0,0 +1,283 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// ASoC machine driver for the Samsung Galaxy Note Pro 12.2 (SM-P900, v1a)
++// WM5102 codec on SPI2, Exynos5420 I2S0.
++//
++// The codec is the I2S clock provider (AIF1 master, as in the downstream
++// adonisuniv_wm5102.c).  MCLK1 is the 24 MHz XXTI crystal routed to the
++// PMU CLKOUT pin; FLL1 locks SYSCLK to it.  Speakers are driven straight
++// from SPKOUTL/R (OUT4), headphones from HPOUT1.
++
++#include <linux/clk.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#include "i2s.h"
++#include "../codecs/arizona.h"
++#include "../codecs/wm5102.h"
++
++#define V1A_MCLK1_RATE		24000000
++
++struct v1a_priv {
++	struct snd_soc_component *codec;
++	unsigned int sysclk_rate;
++	bool sysclk_on;
++};
++
++static int v1a_start_sysclk(struct snd_soc_card *card)
++{
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(card);
++	struct snd_soc_component *codec = priv->codec;
++	int ret;
++
++	if (!codec)
++		return 0;
++
++	ret = snd_soc_component_set_pll(codec, WM5102_FLL1_REFCLK,
++					ARIZONA_FLL_SRC_NONE, 0, 0);
++	if (ret < 0) {
++		dev_err(codec->dev, "Failed to clear FLL1 REFCLK: %d\n", ret);
++		return ret;
++	}
++
++	ret = snd_soc_component_set_pll(codec, WM5102_FLL1,
++					ARIZONA_FLL_SRC_MCLK1,
++					V1A_MCLK1_RATE, priv->sysclk_rate);
++	if (ret < 0) {
++		dev_err(codec->dev, "Failed to start FLL1: %d\n", ret);
++		return ret;
++	}
++
++	ret = snd_soc_component_set_sysclk(codec, ARIZONA_CLK_SYSCLK,
++					   ARIZONA_CLK_SRC_FLL1,
++					   priv->sysclk_rate,
++					   SND_SOC_CLOCK_IN);
++	if (ret < 0) {
++		dev_err(codec->dev, "Failed to set SYSCLK: %d\n", ret);
++		return ret;
++	}
++
++	priv->sysclk_on = true;
++	return 0;
++}
++
++static int v1a_stop_sysclk(struct snd_soc_card *card)
++{
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(card);
++	struct snd_soc_component *codec = priv->codec;
++	int ret;
++
++	if (!codec || !priv->sysclk_on)
++		return 0;
++
++	ret = snd_soc_component_set_pll(codec, WM5102_FLL1, 0, 0, 0);
++	if (ret < 0)
++		dev_err(codec->dev, "Failed to stop FLL1: %d\n", ret);
++
++	ret = snd_soc_component_set_sysclk(codec, ARIZONA_CLK_SYSCLK,
++					   ARIZONA_CLK_SRC_FLL1, 0, 0);
++	if (ret < 0)
++		dev_err(codec->dev, "Failed to stop SYSCLK: %d\n", ret);
++
++	priv->sysclk_on = false;
++	return 0;
++}
++
++static int v1a_aif1_hw_params(struct snd_pcm_substream *substream,
++			      struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_card *card = rtd->card;
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	unsigned int rate;
++	int ret;
++
++	switch (params_rate(params)) {
++	case 8000:
++	case 16000:
++	case 32000:
++	case 48000:
++	case 96000:
++		rate = 49152000;
++		break;
++	case 11025:
++	case 22050:
++	case 44100:
++	case 88200:
++		rate = 45158400;
++		break;
++	default:
++		dev_err(card->dev, "Unsupported rate %u\n", params_rate(params));
++		return -EINVAL;
++	}
++
++	if (rate != priv->sysclk_rate || !priv->sysclk_on) {
++		priv->sysclk_rate = rate;
++		ret = v1a_start_sysclk(card);
++		if (ret)
++			return ret;
++	}
++
++	/* I2S0 is the clock consumer; it still needs an operating clock */
++	return snd_soc_dai_set_sysclk(cpu_dai, SAMSUNG_I2S_OPCLK, 0,
++				      SAMSUNG_I2S_OPCLK_PCLK);
++}
++
++static const struct snd_soc_ops v1a_aif1_ops = {
++	.hw_params = v1a_aif1_hw_params,
++};
++
++static int v1a_set_bias_level(struct snd_soc_card *card,
++			      struct snd_soc_dapm_context *dapm,
++			      enum snd_soc_bias_level level)
++{
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(card);
++
++	if (!priv->codec || dapm->dev != priv->codec->dev)
++		return 0;
++
++	switch (level) {
++	case SND_SOC_BIAS_STANDBY:
++		if (card->dapm.bias_level == SND_SOC_BIAS_OFF)
++			v1a_start_sysclk(card);
++		break;
++	case SND_SOC_BIAS_OFF:
++		v1a_stop_sysclk(card);
++		break;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++static int v1a_late_probe(struct snd_soc_card *card)
++{
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(card);
++	struct snd_soc_pcm_runtime *rtd;
++	struct snd_soc_dai *aif1_dai;
++	int ret;
++
++	rtd = snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
++	aif1_dai = snd_soc_rtd_to_codec(rtd, 0);
++	priv->codec = aif1_dai->component;
++
++	ret = snd_soc_dai_set_sysclk(aif1_dai, ARIZONA_CLK_SYSCLK, 0, 0);
++	if (ret < 0) {
++		dev_err(aif1_dai->dev, "Failed to set AIF1 clock: %d\n", ret);
++		return ret;
++	}
++
++	return v1a_start_sysclk(card);
++}
++
++static const struct snd_soc_dapm_widget v1a_dapm_widgets[] = {
++	SND_SOC_DAPM_SPK("Speaker", NULL),
++	SND_SOC_DAPM_HP("Headphone", NULL),
++	SND_SOC_DAPM_MIC("Main Mic", NULL),
++};
++
++static const struct snd_kcontrol_new v1a_controls[] = {
++	SOC_DAPM_PIN_SWITCH("Speaker"),
++	SOC_DAPM_PIN_SWITCH("Headphone"),
++	SOC_DAPM_PIN_SWITCH("Main Mic"),
++};
++
++SND_SOC_DAILINK_DEFS(aif1,
++	DAILINK_COMP_ARRAY(COMP_CPU(SAMSUNG_I2S_DAI)),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "wm5102-aif1")),
++	DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++static struct snd_soc_dai_link v1a_dai_links[] = {
++	{
++		.name		= "WM5102 AIF1",
++		.stream_name	= "HiFi Primary",
++		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++				  SND_SOC_DAIFMT_CBP_CFP,
++		.ops		= &v1a_aif1_ops,
++		SND_SOC_DAILINK_REG(aif1),
++	},
++};
++
++static struct snd_soc_card v1a_card = {
++	.owner			= THIS_MODULE,
++	.dai_link		= v1a_dai_links,
++	.num_links		= ARRAY_SIZE(v1a_dai_links),
++	.controls		= v1a_controls,
++	.num_controls		= ARRAY_SIZE(v1a_controls),
++	.dapm_widgets		= v1a_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(v1a_dapm_widgets),
++	.set_bias_level		= v1a_set_bias_level,
++	.late_probe		= v1a_late_probe,
++};
++
++static int v1a_audio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct snd_soc_card *card = &v1a_card;
++	struct snd_soc_dai_link *link = &v1a_dai_links[0];
++	struct device_node *cpu_node, *codec_node;
++	struct v1a_priv *priv;
++	int ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	priv->sysclk_rate = 49152000;
++
++	card->dev = dev;
++	snd_soc_card_set_drvdata(card, priv);
++
++	ret = snd_soc_of_parse_card_name(card, "model");
++	if (ret)
++		return ret;
++
++	ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
++	if (ret)
++		return ret;
++
++	cpu_node = of_parse_phandle(dev->of_node, "samsung,i2s-controller", 0);
++	if (!cpu_node)
++		return dev_err_probe(dev, -EINVAL, "missing i2s-controller\n");
++
++	codec_node = of_parse_phandle(dev->of_node, "samsung,audio-codec", 0);
++	if (!codec_node) {
++		of_node_put(cpu_node);
++		return dev_err_probe(dev, -EINVAL, "missing audio-codec\n");
++	}
++
++	link->cpus->of_node = cpu_node;
++	link->platforms->of_node = cpu_node;
++	link->codecs->of_node = codec_node;
++
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret)
++		dev_err_probe(dev, ret, "Failed to register card\n");
++
++	of_node_put(codec_node);
++	of_node_put(cpu_node);
++	return ret;
++}
++
++static const struct of_device_id v1a_audio_of_match[] = {
++	{ .compatible = "samsung,v1a-wm5102-audio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, v1a_audio_of_match);
++
++static struct platform_driver v1a_audio_driver = {
++	.driver = {
++		.name		= "v1a-wm5102-audio",
++		.of_match_table	= v1a_audio_of_match,
++		.pm		= &snd_soc_pm_ops,
++	},
++	.probe = v1a_audio_probe,
++};
++module_platform_driver(v1a_audio_driver);
++
++MODULE_DESCRIPTION("ASoC SM-P900 (v1a) WM5102 machine driver");
++MODULE_LICENSE("GPL");

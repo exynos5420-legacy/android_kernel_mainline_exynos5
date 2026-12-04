@@ -1,0 +1,32 @@
+From 6efcae050009d54d08e1b649c8dd9fb1e965f2df Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 19:04:21 +0100
+Subject: [PATCH 42/47] misc: mobicore: disable the NWd trace buffer (memory
+ corruption)
+
+With MC_MEM_TRACES the secure world writes its trace log into a buffer
+handed over by MC_IO_LOG_SETUP; on the SM-T805 the log text ended up in
+kernel slab memory (dentry / proc inode corruption, oopses with ASCII
+"drTima"/"drMain" fragments in registers, 50-215 s after boot). Without
+the trace buffer the tablet stays up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h b/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
+index 768d53091..2b3ca9ecd 100644
+--- a/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
++++ b/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
+@@ -7,7 +7,8 @@
+ extern int mc_ssiq_irq;
+ #define MC_INTR_SSIQ	mc_ssiq_irq
+ 
+-#define MC_MEM_TRACES
++/* MC_MEM_TRACES off: the secure world wrote its trace log into freed kernel pages (dentry corruption) */
++/* #define MC_MEM_TRACES */
+ #define MC_FASTCALL_WORKER_THREAD
+ 
+ #endif /* _MC_DRV_PLATFORM_H_ */

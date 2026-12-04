@@ -1,0 +1,272 @@
+From 30d72d8bb477173de017e52b9ae45137aa6f6253 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 03:57:59 +0100
+Subject: [PATCH 38/47] ASoC: samsung: v1a_wm5102: add the modem voice link
+ (AIF2)
+
+With "samsung,modem-voice" the card gets a second link, dummy CPU <->
+wm5102-aif2, for the CP voice PCM of the SM-T805: the CP is the AIF2 clock
+provider, FLL2 locks to AIF2 BCLK (256/512 kHz for 8/16 kHz) and clocks a
+24.576 MHz ASYNCCLK, as the downstream adonisuniv_wm5102 driver.
+
+ARM: dts: chagall-lte: add the WM5102 codec and sound card.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    |  90 ++++++++++++++++
+ sound/soc/samsung/v1a_wm5102.c                | 102 +++++++++++++++++-
+ 2 files changed, 191 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index a20762386..c7cce5e52 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -154,3 +154,93 @@ mobicore {
+ 		interrupts = <GIC_SPI 223 IRQ_TYPE_EDGE_RISING>;
+ 	};
+ };
++
++/*
++ * WM5102 audio (downstream board-universal5420-audio-w.c, same machine
++ * driver as the SM-P900): SPI2, CS GPB1(2), IRQ GPX2(5), LDOENA GPG0(1),
++ * RESET GPG0(6), supplies from S2MPS11 LDO2. AIF2 carries the modem voice.
++ */
++#include <dt-bindings/sound/samsung-i2s.h>
++
++/ {
++	vbat_audio: regulator-vbat-audio {
++		compatible = "regulator-fixed";
++		regulator-name = "VBAT_AUDIO";
++		regulator-min-microvolt = <3800000>;
++		regulator-max-microvolt = <3800000>;
++		regulator-always-on;
++	};
++
++	sound {
++		compatible = "samsung,v1a-wm5102-audio";
++		model = "CHAGALL-WM5102";
++		samsung,i2s-controller = <&i2s0>;
++		samsung,audio-codec = <&wm5102>;
++		samsung,modem-voice;
++		audio-routing = "Speaker", "SPKOUTLP",
++				"Speaker", "SPKOUTLN",
++				"Speaker", "SPKOUTRP",
++				"Speaker", "SPKOUTRN",
++				"Headphone", "HPOUT1L",
++				"Headphone", "HPOUT1R",
++				"IN1L", "Internal Mic",
++				"Internal Mic", "MICVDD",
++				"IN1R", "Headset Mic",
++				"Headset Mic", "MICBIAS1";
++	};
++};
++
++&pinctrl_0 {
++	codec_irq: codec-irq-pins {
++		samsung,pins = "gpx2-5";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++};
++
++&i2s0 {
++	assigned-clocks = <&i2s0 CLK_I2S_RCLK_SRC>;
++	assigned-clock-parents = <&clock_audss EXYNOS_I2S_BUS>;
++	status = "okay";
++};
++
++&spi_2 {
++	cs-gpios = <&gpb1 2 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	wm5102: audio-codec@0 {
++		compatible = "wlf,wm5102";
++		reg = <0>;
++		spi-max-frequency = <10000000>;
++
++		interrupt-parent = <&gpx2>;
++		interrupts = <5 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++		gpio-controller;
++		#gpio-cells = <2>;
++		#sound-dai-cells = <1>;
++
++		reset-gpios = <&gpg0 6 GPIO_ACTIVE_HIGH>;
++		wlf,ldoena = <&gpg0 1 GPIO_ACTIVE_HIGH>;
++
++		/* MCLK1: 24 MHz XXTI on the PMU CLKOUT pin, MCLK2: PMIC 32 kHz */
++		clocks = <&pmu_system_controller 0>,
++			 <&s2mps11_osc S2MPS11_CLK_AP>;
++		clock-names = "mclk1", "mclk2";
++		assigned-clocks = <&pmu_system_controller 0>;
++		assigned-clock-parents = <&clock CLK_FIN_PLL>;
++
++		AVDD-supply = <&ldo2_reg>;
++		LDOVDD-supply = <&ldo2_reg>;
++		DBVDD1-supply = <&ldo2_reg>;
++		DBVDD2-supply = <&ldo2_reg>;
++		DBVDD3-supply = <&ldo2_reg>;
++		CPVDD-supply = <&ldo2_reg>;
++		SPKVDDL-supply = <&vbat_audio>;
++		SPKVDDR-supply = <&vbat_audio>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&codec_irq>;
++	};
++};
+diff --git a/sound/soc/samsung/v1a_wm5102.c b/sound/soc/samsung/v1a_wm5102.c
+index 1789e00b4..a4fef92ef 100644
+--- a/sound/soc/samsung/v1a_wm5102.c
++++ b/sound/soc/samsung/v1a_wm5102.c
+@@ -21,11 +21,14 @@
+ #include "../codecs/wm5102.h"
+ 
+ #define V1A_MCLK1_RATE		24000000
++/* ASYNCCLK for the modem voice path (AIF2), as the downstream driver */
++#define V1A_ASYNCCLK_RATE	(48000 * 512)
+ 
+ struct v1a_priv {
+ 	struct snd_soc_component *codec;
+ 	struct gpio_desc *gpio_mic_bias;
+ 	unsigned int sysclk_rate;
++	unsigned int aif2_rate;
+ 	bool sysclk_on;
+ };
+ 
+@@ -174,9 +177,84 @@ static int v1a_late_probe(struct snd_soc_card *card)
+ 		return ret;
+ 	}
+ 
++	if (card->num_links > 1) {
++		struct snd_soc_dai *aif2_dai;
++
++		rtd = snd_soc_get_pcm_runtime(card, &card->dai_link[1]);
++		aif2_dai = snd_soc_rtd_to_codec(rtd, 0);
++		ret = snd_soc_dai_set_sysclk(aif2_dai, ARIZONA_CLK_ASYNCCLK, 0, 0);
++		if (ret < 0)
++			dev_err(aif2_dai->dev, "Failed to set AIF2 clock: %d\n", ret);
++	}
++
+ 	return v1a_start_sysclk(card);
+ }
+ 
++/*
++ * Modem voice (SM-T805): the CP is the AIF2 clock provider (I2S, 16 bit
++ * stereo frames). FLL2 locks to AIF2 BCLK and clocks ASYNCCLK, which AIF2
++ * runs from. The audio HAL keeps this PCM open (hostless) during calls.
++ */
++static int v1a_voice_hw_params(struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_component *codec = codec_dai->component;
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++	unsigned int rate = params_rate(params);
++	unsigned int bclk = rate == 16000 ? 512000 : 256000;
++	int ret;
++
++	if (priv->aif2_rate == rate)
++		return 0;
++	snd_soc_component_set_pll(codec, WM5102_FLL2, 0, 0, 0);
++
++	ret = snd_soc_component_set_pll(codec, WM5102_FLL2_REFCLK,
++					ARIZONA_FLL_SRC_MCLK1, V1A_MCLK1_RATE,
++					V1A_ASYNCCLK_RATE);
++	if (ret)
++		dev_warn(codec->dev, "FLL2 REFCLK: %d\n", ret);
++	ret = snd_soc_component_set_pll(codec, WM5102_FLL2,
++					ARIZONA_FLL_SRC_AIF2BCLK, bclk,
++					V1A_ASYNCCLK_RATE);
++	if (ret) {
++		dev_err(codec->dev, "Failed to start FLL2: %d\n", ret);
++		return ret;
++	}
++	ret = snd_soc_component_set_sysclk(codec, ARIZONA_CLK_ASYNCCLK,
++					   ARIZONA_CLK_SRC_FLL2,
++					   V1A_ASYNCCLK_RATE, SND_SOC_CLOCK_IN);
++	if (ret) {
++		dev_err(codec->dev, "Failed to set ASYNCCLK: %d\n", ret);
++		return ret;
++	}
++	priv->aif2_rate = rate;
++	dev_info(codec->dev, "voice: %u Hz, AIF2 BCLK %u\n", rate, bclk);
++	return 0;
++}
++
++static int v1a_voice_hw_free(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct v1a_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++
++	if (snd_soc_dai_stream_active(snd_soc_rtd_to_codec(rtd, 0), SNDRV_PCM_STREAM_PLAYBACK) ||
++	    snd_soc_dai_stream_active(snd_soc_rtd_to_codec(rtd, 0), SNDRV_PCM_STREAM_CAPTURE))
++		return 0;
++	snd_soc_component_set_sysclk(codec, ARIZONA_CLK_ASYNCCLK,
++				     ARIZONA_CLK_SRC_FLL2, 0, 0);
++	snd_soc_component_set_pll(codec, WM5102_FLL2, 0, 0, 0);
++	priv->aif2_rate = 0;
++	return 0;
++}
++
++static const struct snd_soc_ops v1a_voice_ops = {
++	.hw_params = v1a_voice_hw_params,
++	.hw_free = v1a_voice_hw_free,
++};
++
+ /* Main mic: MICVDD plus the board's external bias switch (MAINMIC_BIAS) */
+ static int v1a_main_mic_bias(struct snd_soc_dapm_widget *w,
+ 			     struct snd_kcontrol *kcontrol, int event)
+@@ -218,6 +296,11 @@ SND_SOC_DAILINK_DEFS(aif1,
+ 	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "wm5102-aif1")),
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
++SND_SOC_DAILINK_DEFS(voice,
++	DAILINK_COMP_ARRAY(COMP_DUMMY()),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "wm5102-aif2")),
++	DAILINK_COMP_ARRAY(COMP_DUMMY()));
++
+ static struct snd_soc_dai_link v1a_dai_links[] = {
+ 	{
+ 		.name		= "WM5102 AIF1",
+@@ -227,6 +310,16 @@ static struct snd_soc_dai_link v1a_dai_links[] = {
+ 		.ops		= &v1a_aif1_ops,
+ 		SND_SOC_DAILINK_REG(aif1),
+ 	},
++	{
++		/* Only with "samsung,modem-voice": CP <-> AIF2 */
++		.name		= "WM5102 AIF2 Voice",
++		.stream_name	= "Voice Call",
++		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++				  SND_SOC_DAIFMT_CBC_CFC,
++		.ops		= &v1a_voice_ops,
++		.ignore_suspend	= 1,
++		SND_SOC_DAILINK_REG(voice),
++	},
+ };
+ 
+ static struct snd_soc_card v1a_card = {
+@@ -286,6 +379,13 @@ static int v1a_audio_probe(struct platform_device *pdev)
+ 	link->platforms->of_node = cpu_node;
+ 	link->codecs->of_node = codec_node;
+ 
++	if (of_property_read_bool(dev->of_node, "samsung,modem-voice")) {
++		v1a_dai_links[1].codecs->of_node = codec_node;
++		card->num_links = 2;
++	} else {
++		card->num_links = 1;
++	}
++
+ 	ret = devm_snd_soc_register_card(dev, card);
+ 	if (ret)
+ 		dev_err_probe(dev, ret, "Failed to register card\n");
+@@ -311,5 +411,5 @@ static struct platform_driver v1a_audio_driver = {
+ };
+ module_platform_driver(v1a_audio_driver);
+ 
+-MODULE_DESCRIPTION("ASoC SM-P900 (v1a) WM5102 machine driver");
++MODULE_DESCRIPTION("ASoC Galaxy Tab S / Tab Pro (Exynos5420) WM5102 machine driver");
+ MODULE_LICENSE("GPL");

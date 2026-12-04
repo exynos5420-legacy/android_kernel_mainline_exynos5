@@ -1,0 +1,44 @@
+From 2e6663dfbfbf0a172500592a2f68e2fd86163364 Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Tue, 1 Dec 2026 23:48:15 +0100
+Subject: [PATCH 06/47] ARM: dts: samsung: exynos5420-v1a-wifi: add touchbutton
+ backlight LED
+
+The back/menu touchbutton LEDs are powered by MAX77802 LDO23
+(downstream key_led_3.3v, 3.0 V in mxts.c). Expose it as an on/off
+regulator LED named button-backlight for userspace.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index b24e067e1..a9297885f 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -114,6 +114,13 @@ stylus_reg: stylus-regulator {
+ 		enable-active-high;
+ 		vin-supply = <&ldo3_reg>;
+ 	};
++
++	/* back/menu touchbutton backlight, downstream "key_led_3.3v" */
++	led-touchkey {
++		compatible = "regulator-led";
++		vled-supply = <&ldo23_reg>;
++		label = "button-backlight";
++	};
+ };
+ 
+ &accelerometer {
+@@ -268,3 +275,9 @@ i2c24_gpio_bus: i2c24-gpio-bus-pins {
+ 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+ 	};
+ };
++
++&ldo23_reg {
++	/* mxts.c BL_STANDARD: 3.0 V, on/off only */
++	regulator-min-microvolt = <3000000>;
++	regulator-max-microvolt = <3000000>;
++};

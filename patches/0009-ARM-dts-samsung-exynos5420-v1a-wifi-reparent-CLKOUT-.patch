@@ -1,0 +1,29 @@
+From 49f174ab111f999dc04cb313fa7724102b4750eb Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 02:27:39 +0100
+Subject: [PATCH 09/47] ARM: dts: samsung: exynos5420-v1a-wifi: reparent CLKOUT
+ (WM5102 MCLK1) to XXTI
+
+sboot leaves the PMU CLKOUT mux on another source, so the clock reads
+0 Hz and FLL1 locks to the wrong reference: playback ran at ~0.53x.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index 010090cb8..e1295a008 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -347,6 +347,9 @@ wm5102: audio-codec@0 {
+ 		clocks = <&pmu_system_controller 0>,
+ 			 <&max77802 MAX77802_CLK_32K_AP>;
+ 		clock-names = "mclk1", "mclk2";
++		/* sboot leaves the CLKOUT mux elsewhere: force XXTI (24 MHz) */
++		assigned-clocks = <&pmu_system_controller 0>;
++		assigned-clock-parents = <&clock CLK_FIN_PLL>;
+ 
+ 		AVDD-supply = <&ldo3_reg>;
+ 		LDOVDD-supply = <&ldo3_reg>;

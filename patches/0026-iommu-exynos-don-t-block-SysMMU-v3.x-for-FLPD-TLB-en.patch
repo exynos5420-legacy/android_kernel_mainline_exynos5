@@ -1,0 +1,64 @@
+From 86f85471a442c4578304106ccf8e2e3fa63e5007 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 20:44:21 +0100
+Subject: [PATCH 26/47] iommu/exynos: don't block SysMMU v3.x for FLPD/TLB
+ entry invalidation
+
+Every map that needs a new L2 table and every unmap blocks all client
+SysMMUs of the domain. On Exynos5420 the FIMD shares the exynos-drm
+domain with every gralloc buffer, so an app launch (~130k 4 KiB maps)
+blocks the display SysMMU over and over: thousands of FIMD FIFO
+underruns per launch and visible glitches. The vendor driver invalidates
+by VPN without blocking on v3.x, and the comment in alloc_lv2entry()
+already says that is safe since the entry is not mapped yet. Keep the
+block for v5+.
+
+Launch test (3 Settings launches): 3000-7000 FIFO underruns -> 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/iommu/exynos-iommu.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/iommu/exynos-iommu.c b/drivers/iommu/exynos-iommu.c
+index 38c435d0d..58ef3fbc1 100644
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -677,11 +677,19 @@ static void sysmmu_tlb_invalidate_flpdcache(struct sysmmu_drvdata *data,
+ 	spin_lock_irqsave(&data->lock, flags);
+ 	if (data->active && data->version >= MAKE_MMU_VER(3, 3)) {
+ 		clk_enable(data->clk_master);
+-		if (sysmmu_block(data)) {
+-			if (data->version >= MAKE_MMU_VER(5, 0))
+-				__sysmmu_tlb_invalidate(data);
+-			else
+-				__sysmmu_tlb_invalidate_entry(data, iova, 1);
++		if (data->version < MAKE_MMU_VER(5, 0)) {
++			/*
++			 * v3.x: invalidate by VPN without blocking, like the
++			 * vendor driver. Blocking stalls every master in the
++			 * domain; on Exynos5420 the FIMD sysmmu gets blocked
++			 * for each new L2 table while apps allocate buffers,
++			 * the display FIFO underruns and the panel glitches.
++			 * The entry is not mapped yet, so nothing can be using
++			 * it (see alloc_lv2entry()).
++			 */
++			__sysmmu_tlb_invalidate_entry(data, iova, 1);
++		} else if (sysmmu_block(data)) {
++			__sysmmu_tlb_invalidate(data);
+ 			sysmmu_unblock(data);
+ 		}
+ 		clk_disable(data->clk_master);
+@@ -713,7 +721,10 @@ static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
+ 		if (MMU_MAJ_VER(data->version) == 2)
+ 			num_inv = min_t(unsigned int, size / SPAGE_SIZE, 64);
+ 
+-		if (sysmmu_block(data)) {
++		if (data->version < MAKE_MMU_VER(5, 0)) {
++			/* v3.x: no block, see sysmmu_tlb_invalidate_flpdcache() */
++			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
++		} else if (sysmmu_block(data)) {
+ 			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
+ 			sysmmu_unblock(data);
+ 		}

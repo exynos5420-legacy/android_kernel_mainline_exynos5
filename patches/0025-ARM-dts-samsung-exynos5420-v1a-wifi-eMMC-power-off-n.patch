@@ -1,0 +1,44 @@
+From 102bb8ecbf648e73a2589162c0cff49a7545f4fc Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 19:41:10 +0100
+Subject: [PATCH 25/47] ARM: dts: samsung: exynos5420-v1a-wifi: eMMC power-off
+ notify, no sleep
+
+The Samsung BWBC3R eMMC loses the FTL mapping of recently flushed writes
+across a reboot when the kernel put it to sleep with CMD5 first: the
+blocks read back as the card firmware overlay ("OVL0" + Thumb-2 code),
+which showed up as random ext4 directory/bitmap corruption on userdata
+and errors=panic boot loops. A 64 MiB fsynced pattern lost 5 blocks over
+one reboot without this, 0 with it (Android and recovery paths).
+
+Stock used MMC_CAP2_NO_SLEEP_CMD | MMC_CAP2_POWEROFF_NOTIFY. full-pwr-cycle
+makes the core send POWER_OFF_NOTIFICATION (long on shutdown) instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index 6851dadcb..9d72b8bfa 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -238,6 +238,17 @@ &magnetometer {
+ 	vdd-supply = <&ldo34_reg>;
+ };
+ 
++&mmc_0 {
++	/*
++	 * Samsung BWBC3R eMMC: across a reboot after CMD5 sleep it drops the
++	 * FTL mapping of the last flushed writes (they read back as the
++	 * card's own firmware overlay) and ext4 metadata gets corrupted.
++	 * Stock used MMC_CAP2_NO_SLEEP_CMD and MMC_CAP2_POWEROFF_NOTIFY;
++	 * full-pwr-cycle makes the core send POWER_OFF_NOTIFICATION instead.
++	 */
++	full-pwr-cycle;
++};
++
+ &mmc_1 {
+ 	/* SDR50 is what was verified with PIO; SDR104 untested since then */
+ 	sd-uhs-sdr50;

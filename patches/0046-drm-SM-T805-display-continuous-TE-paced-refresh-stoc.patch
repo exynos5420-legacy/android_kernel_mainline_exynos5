@@ -1,0 +1,430 @@
+From 107e935f24a96858996703a8009f107aaea50def Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 00:08:26 +0100
+Subject: [PATCH 46/47] drm: SM-T805 display: continuous TE-paced refresh,
+ stock mDNIe, HS commands
+
+- exynos_drm_fimd (rgb-sw-trigger): start a SW-triggered frame on every TE
+  unless the previous one is still being sent, so the PSR panel always
+  shows the current buffer (fbcon, boot animation were stuck or at
+  seconds per frame); vblank stays on the frame-done interrupt (TE-based
+  flip completion freed buffers still being scanned: SysMMU fault); no
+  register access while runtime suspended.
+- samsung-dsim (mic): hold the TE-started frames while commands are sent
+  (commands colliding with back-to-back frames locked the SoC up).
+- panel-samsung-s6tnmr7: commands in HS like the vendor DSIM (LP long
+  packets gave a fixed colour cast per brightness level), stock mDNIe
+  AUTO/UI tables + enable before the dimming sequence (vendor ldi_init
+  order), coalesced backlight updates, per-level gamma from the MTP
+  (tables verified identical to the stock driver under TWRP), test keys
+  before the calibration reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c         | 23 +++++
+ drivers/gpu/drm/exynos/exynos_drm_fimd.c      | 60 ++++++++-----
+ .../drm/panel/panel-samsung-s6tnmr7-main.c    | 88 +++++++++++++------
+ .../drm/panel/panel-samsung-s6tnmr7-tables.h  | 24 +++++
+ include/drm/bridge/samsung-dsim.h             |  2 +
+ 5 files changed, 149 insertions(+), 48 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 4095581ba..222dfb773 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -1926,6 +1926,11 @@ static irqreturn_t samsung_dsim_te_irq_handler(int irq, void *dev_id)
+ 	struct samsung_dsim *dsi = (struct samsung_dsim *)dev_id;
+ 	const struct samsung_dsim_plat_data *pdata = dsi->plat_data;
+ 
++	/* no new frames while commands go out (see host_transfer) */
++	if (dsi->mic_path &&
++	    time_before(jiffies, READ_ONCE(dsi->te_hold_until)))
++		return IRQ_HANDLED;
++
+ 	if (pdata->host_ops && pdata->host_ops->te_irq_handler)
+ 		return pdata->host_ops->te_irq_handler(dsi);
+ 
+@@ -2105,7 +2110,25 @@ static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
+ 	xfer.rx_payload = msg->rx_buf;
+ 	xfer.flags = msg->flags;
+ 
++	/*
++	 * MIC/PSR panels get a frame on every TE: hold the TE-started frames
++	 * while commands are sent, else commands and back-to-back frames
++	 * collide and the SoC locks up.  The hold covers a whole command
++	 * sequence (renewed per packet); let the frame in flight finish
++	 * first.
++	 */
++	if (dsi->mic_path && (dsi->state & DSIM_STATE_VIDOUT_AVAILABLE)) {
++		bool held = time_before(jiffies, READ_ONCE(dsi->te_hold_until));
++
++		WRITE_ONCE(dsi->te_hold_until, jiffies + msecs_to_jiffies(50));
++		if (!held)
++			msleep(20);
++	}
++
+ 	ret = samsung_dsim_transfer(dsi, &xfer);
++
++	if (dsi->mic_path)
++		WRITE_ONCE(dsi->te_hold_until, jiffies + msecs_to_jiffies(50));
+ 	return (ret < 0) ? ret : xfer.rx_done;
+ }
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index a487ac95c..fe0c7670c 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -188,11 +188,14 @@ struct fimd_context {
+ 	u32				i80ifcon;
+ 	bool				i80_if;
+ 	/*
+-	 * RGB (video) interface paced by the panel's TE through the per-TE HW
+-	 * trigger (PSR TCON of the SM-T805): window updates mask the trigger,
+-	 * the next TE interrupt unmasks it so the frame starts in sync.
++	 * RGB (video) interface whose frames are only sent on a trigger (PSR
++	 * TCON of the SM-T805): every TE starts a SW-triggered frame unless
++	 * the previous one is still being sent, so the panel always shows the
++	 * current buffer (also fbcon / unflushed fbdev writes).
+ 	 */
+ 	bool				rgb_trigger;
++	atomic_t			rgb_busy;
++	unsigned long			rgb_trig_jiffies;
+ 	/* FIMD -> MIC -> DSIM on Exynos5420: MIC bypass must be cleared */
+ 	bool				mic_path;
+ 	bool				suspended;
+@@ -478,9 +481,10 @@ static void fimd_setup_trigger(struct fimd_context *ctx)
+ 	val &= ~(TRGMODE_ENABLE);
+ 
+ 	if (ctx->rgb_trigger) {
+-		/* per-TE HW trigger, masked until the next TE interrupt */
+-		val &= ~SWTRGCMD_ENABLE;
+-		val |= HWTRIGEN_PER_ENABLE | HWTRGEN_ENABLE | HWTRGMASK_ENABLE;
++		/* SW trigger only, issued from the TE interrupt */
++		val &= ~(SWTRGCMD_ENABLE | HWTRIGEN_PER_ENABLE |
++			 HWTRGEN_ENABLE | HWTRGMASK_ENABLE);
++		val |= TRGMODE_ENABLE;
+ 	} else if (trg_type == I80_HW_TRG) {
+ 		if (ctx->driver_data->has_hw_trigger)
+ 			val |= HWTRGEN_ENABLE | HWTRGMASK_ENABLE;
+@@ -839,17 +843,26 @@ static void fimd_atomic_begin(struct exynos_drm_crtc *crtc)
+ 		fimd_shadow_protect_win(ctx, i, true);
+ }
+ 
+-/* hold the HW trigger while the window registers change (vendor TRIG_MASK) */
+-static void fimd_rgb_trigger_mask(struct fimd_context *ctx, bool mask)
++/* start one frame, unless the previous one is still on its way */
++static void fimd_rgb_trigger(struct fimd_context *ctx)
+ {
+ 	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+-	u32 reg = readl(timing_base + TRIGCON);
+ 
+-	if (mask)
+-		reg |= HWTRGMASK_ENABLE;
+-	else
+-		reg &= ~HWTRGMASK_ENABLE;
+-	writel(reg, timing_base + TRIGCON);
++	/* TE can still fire while the display block is being powered down */
++	if (ctx->suspended || !pm_runtime_active(ctx->dev))
++		return;
++
++	/* TE can still fire while the display block is being powered down */
++	if (ctx->suspended || !pm_runtime_active(ctx->dev))
++		return;
++
++	if (atomic_cmpxchg(&ctx->rgb_busy, 0, 1) != 0 &&
++	    time_before(jiffies, ctx->rgb_trig_jiffies + msecs_to_jiffies(50)))
++		return;
++
++	ctx->rgb_trig_jiffies = jiffies;
++	writel(readl(timing_base + TRIGCON) | TRGMODE_ENABLE | SWTRGCMD_ENABLE,
++	       timing_base + TRIGCON);
+ }
+ 
+ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
+@@ -864,9 +877,6 @@ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
+ 		fimd_shadow_protect_win(ctx, i, false);
+ 
+ 	exynos_crtc_handle_event(crtc);
+-
+-	if (ctx->rgb_trigger)
+-		fimd_rgb_trigger_mask(ctx, true);
+ }
+ 
+ static void fimd_update_plane(struct exynos_drm_crtc *crtc,
+@@ -1065,14 +1075,15 @@ static void fimd_te_handler(struct exynos_drm_crtc *crtc)
+ 		return;
+ 
+ 	/*
+-	 * PSR panel: frames are only sent after updates, so the steady TE
+-	 * is the vblank source (the frame interrupt alone would leave
+-	 * vblank waits of commits without a new frame hanging).
++	 * PSR panel: TE only starts frames.  vblank / flip completion stays
++	 * on the frame-done interrupt, so a buffer is released only after
++	 * the frame reading it has been sent (else SysMMU faults on freed
++	 * buffers).
+ 	 */
+ 	if (ctx->rgb_trigger) {
+ 		if (!ctx->suspended)
+-			fimd_rgb_trigger_mask(ctx, false);
+-		goto out;
++			fimd_rgb_trigger(ctx);
++		return;
+ 	}
+ 
+ 	if (trg_type == I80_HW_TRG)
+@@ -1143,7 +1154,10 @@ static irqreturn_t fimd_irq_handler(int irq, void *dev_id)
+ 	if (!ctx->drm_dev)
+ 		goto out;
+ 
+-	if (!ctx->i80_if && !ctx->rgb_trigger)
++	if (ctx->rgb_trigger)
++		atomic_set(&ctx->rgb_busy, 0);
++
++	if (!ctx->i80_if)
+ 		drm_crtc_handle_vblank(&ctx->crtc->base);
+ 
+ 	if (ctx->i80_if) {
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+index 6690a4d9d..069666b44 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+@@ -20,6 +20,7 @@
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
++#include <linux/workqueue.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -95,6 +96,7 @@ struct s6tnmr7 {
+ 	struct gpio_desc *enable_gpio;	/* LCD_EN */
+ 	struct gpio_desc *ready_gpio;	/* TCON_RDY, high once the TCON runs */
+ 	struct mutex lock;		/* panel state vs. backlight updates */
++	struct delayed_work bl_work;	/* coalesced brightness updates */
+ 	bool prepared;
+ 	u8 id[S6TNMR7_ID_LEN];
+ 
+@@ -132,6 +134,11 @@ static void s6tnmr7_write(struct mipi_dsi_multi_context *dsi_ctx,
+ 	if (dsi_ctx->accum_err)
+ 		return;
+ 
++	/*
++	 * Commands go out in HS like the vendor DSIM driver: LP long packets
++	 * (34-byte gamma) were taken wrongly by the TCON, a fixed colour cast
++	 * per brightness level.  Reads stay LP (BTA).
++	 */
+ 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+ 		msg.flags |= MIPI_DSI_MSG_USE_LPM;
+ 
+@@ -314,9 +321,17 @@ static void s6tnmr7_init_dimming(struct s6tnmr7 *ctx)
+ 		LDI_HBMR_REG, LDI_HBMG_REG, LDI_HBMB_REG
+ 	};
+ 	struct device *dev = &ctx->dsi->dev;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+ 	u8 mtp[LDI_MTP_LEN], hbm[LDI_HBM_MAX];
+ 	int c, ret;
+ 
++	/* unlock the calibration registers (level 2/3 test keys) */
++	s6tnmr7_seq(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	s6tnmr7_seq(&dsi_ctx, 0xf1, 0x5a, 0x5a);
++	s6tnmr7_seq(&dsi_ctx, 0xfc, 0x5a, 0x5a);
++	if (dsi_ctx.accum_err)
++		dev_warn(dev, "test key write failed: %d\n", dsi_ctx.accum_err);
++
+ 	for (c = 0; c < CI_MAX; c++) {
+ 		ret = s6tnmr7_read_offset(ctx, mtp_reg[c], mtp + c * MTP_VMAX,
+ 					  MTP_VMAX);
+@@ -326,7 +341,8 @@ static void s6tnmr7_init_dimming(struct s6tnmr7 *ctx)
+ 		}
+ 	}
+ 
+-	dev_info(dev, "MTP %*ph\n", LDI_MTP_LEN, mtp);
++	/* verified: the resulting tables equal the stock driver's (TWRP) */
++	dev_dbg(dev, "MTP %*ph\n", LDI_MTP_LEN, mtp);
+ 	ret = s6tnmr7_init_gamma_table(ctx, mtp);
+ 	if (ret) {
+ 		dev_err(dev, "failed to compute gamma tables: %d\n", ret);
+@@ -359,14 +375,7 @@ static void s6tnmr7_init_dimming(struct s6tnmr7 *ctx)
+ 
+ 	s6tnmr7_init_gamma_level(ctx);
+ 	ctx->dimming_ready = true;
+-	dev_info(dev, "gamma[%u] %*ph\n", ctx->gamma_level[DEFAULT_BRIGHTNESS],
+-		 GAMMA_PARAM_SIZE,
+-		 ctx->gamma_table[ctx->gamma_level[DEFAULT_BRIGHTNESS]]);
+-	for (c = 0; c < IBRIGHTNESS_MAX; c++)
+-		dev_info(dev, "gamma[%u nit] %*ph aor %*ph\n", dim_table[c],
+-			 GAMMA_PARAM_SIZE - 1, &ctx->gamma_table[c][1],
+-			 AID_PARAM_SIZE - 1, &ctx->aor[c][1]);
+-	dev_info(dev, "smart dimming tables ready\n");
++	dev_dbg(dev, "smart dimming tables ready\n");
+ }
+ 
+ /* gamma, AOR, ELVSS, ACL off, then latch (vendor update_brightness) */
+@@ -476,28 +485,41 @@ static int s6tnmr7_prepare(struct drm_panel *panel)
+ 	mutex_lock(&ctx->lock);
+ 	if (!ctx->dimming_ready && !ret)
+ 		s6tnmr7_init_dimming(ctx);
+-	ret = s6tnmr7_set_brightness(ctx, backlight_get_brightness(ctx->bl));
+-	if (ret)
+-		dev_warn(dev, "failed to set brightness: %d\n", ret);
+-	ctx->prepared = true;
+ 	mutex_unlock(&ctx->lock);
+ 
+ 	/*
+-	 * mDNIe stays off: enabling it (545h = 03h) without the vendor
+-	 * scenario tables lifts black to blue.
++	 * mDNIe with the stock AUTO/UI tables: the image path the panel is
++	 * tuned for (enabled without tables it lifts black to blue, off the
++	 * colours drift with the brightness).
+ 	 */
++	s6tnmr7_seq(&dsi_ctx, 0xb0, S6TNMR7_MDNIE_ADDR_1 & 0xff);
++	s6tnmr7_write(&dsi_ctx, s6tnmr7_mdnie_auto_ui_1,
++		      sizeof(s6tnmr7_mdnie_auto_ui_1));
++	mipi_dsi_msleep(&dsi_ctx, 17);
++	s6tnmr7_seq(&dsi_ctx, 0xb0, S6TNMR7_MDNIE_ADDR_2 & 0xff);
++	s6tnmr7_write(&dsi_ctx, s6tnmr7_mdnie_auto_ui_2,
++		      sizeof(s6tnmr7_mdnie_auto_ui_2));
++	mipi_dsi_msleep(&dsi_ctx, 17);
++	/* mDNIe on (545h = 03h) */
++	s6tnmr7_seq(&dsi_ctx, 0xb0, 0x45);
++	s6tnmr7_seq(&dsi_ctx, 0xb6, 0x03);
+ 	/* TE output for the touch controller */
+ 	s6tnmr7_seq(&dsi_ctx, 0xb0, 0xc7);
+ 	s6tnmr7_seq(&dsi_ctx, 0xb1, 0x07, 0x08);
+ 
+ 	if (dsi_ctx.accum_err) {
+-		mutex_lock(&ctx->lock);
+-		ctx->prepared = false;
+-		mutex_unlock(&ctx->lock);
+ 		s6tnmr7_power_off(ctx);
+ 		return dsi_ctx.accum_err;
+ 	}
+ 
++	/* dimming last, with mDNIe already running (vendor ldi_init order) */
++	mutex_lock(&ctx->lock);
++	ret = s6tnmr7_set_brightness(ctx, backlight_get_brightness(ctx->bl));
++	if (ret)
++		dev_warn(dev, "failed to set brightness: %d\n", ret);
++	ctx->prepared = true;
++	mutex_unlock(&ctx->lock);
++
+ 	return 0;
+ }
+ 
+@@ -529,6 +551,7 @@ static int s6tnmr7_unprepare(struct drm_panel *panel)
+ 	mutex_lock(&ctx->lock);
+ 	ctx->prepared = false;
+ 	mutex_unlock(&ctx->lock);
++	cancel_delayed_work_sync(&ctx->bl_work);
+ 
+ 	s6tnmr7_power_off(ctx);
+ 
+@@ -576,17 +599,30 @@ static const struct drm_panel_funcs s6tnmr7_panel_funcs = {
+ 	.get_modes = s6tnmr7_get_modes,
+ };
+ 
+-static int s6tnmr7_bl_update_status(struct backlight_device *bl)
++static void s6tnmr7_bl_work(struct work_struct *work)
+ {
+-	struct s6tnmr7 *ctx = bl_get_data(bl);
+-	int ret = 0;
++	struct s6tnmr7 *ctx = container_of(to_delayed_work(work),
++					   struct s6tnmr7, bl_work);
+ 
+ 	mutex_lock(&ctx->lock);
+-	if (ctx->prepared)
+-		ret = s6tnmr7_set_brightness(ctx, backlight_get_brightness(bl));
++	if (ctx->prepared &&
++	    s6tnmr7_set_brightness(ctx, backlight_get_brightness(ctx->bl)))
++		dev_warn(&ctx->dsi->dev, "failed to set brightness\n");
+ 	mutex_unlock(&ctx->lock);
++}
+ 
+-	return ret;
++/*
++ * A brightness slider writes many levels per second; every level is a
++ * 14-packet sequence sent between held-off video frames.  Apply only the
++ * latest level, at most every 60 ms, so sequences never pile up.
++ */
++static int s6tnmr7_bl_update_status(struct backlight_device *bl)
++{
++	struct s6tnmr7 *ctx = bl_get_data(bl);
++
++	schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(60));
++
++	return 0;
+ }
+ 
+ static const struct backlight_ops s6tnmr7_bl_ops = {
+@@ -613,6 +649,7 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
+ 	ret = devm_mutex_init(dev, &ctx->lock);
+ 	if (ret)
+ 		return ret;
++	INIT_DELAYED_WORK(&ctx->bl_work, s6tnmr7_bl_work);
+ 
+ 	ctx->vdd = devm_regulator_get(dev, "vdd");
+ 	if (IS_ERR(ctx->vdd))
+@@ -653,7 +690,7 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+ 			  MIPI_DSI_MODE_VIDEO_NO_HFP |
+ 			  MIPI_DSI_MODE_VIDEO_NO_HBP |
+-			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
++			  MIPI_DSI_MODE_NO_EOT_PACKET;
+ 
+ 	/* the TCON only answers once the DSI link is up */
+ 	ctx->panel.prepare_prev_first = true;
+@@ -675,6 +712,7 @@ static void s6tnmr7_remove(struct mipi_dsi_device *dsi)
+ 	struct s6tnmr7 *ctx = mipi_dsi_get_drvdata(dsi);
+ 	int ret;
+ 
++	cancel_delayed_work_sync(&ctx->bl_work);
+ 	ret = mipi_dsi_detach(dsi);
+ 	if (ret < 0)
+ 		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-tables.h b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-tables.h
+index bee7312b3..a764f10eb 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-tables.h
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-tables.h
+@@ -1291,4 +1291,28 @@ static const struct rgb_t offset_color[IBRIGHTNESS_MAX][IV_MAX] =
+ static const struct rgb_t (*poffset_color)[IV_MAX] = offset_color;
+ 
+ 
++/*
++ * mDNIe "AUTO" mode, UI scenario (vendor mdnie_lite_table_ch.h, what the
++ * stock kernel loads; the panel colour coordinate maps to the neutral white
++ * point, so no ASCR correction).  Written at 0x0982 and 0x09D4.
++ */
++#define S6TNMR7_MDNIE_ADDR_1	0x0982
++#define S6TNMR7_MDNIE_ADDR_2	0x09d4
++static const u8 s6tnmr7_mdnie_auto_ui_1[] = {
++	0xba, 0x09, 0x03, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xa0, 0x06, 0x40, 0x62, 0x48, 0x14, 0xb3, 0x87,
++	0x40, 0x36, 0xfa, 0x5a, 0xe5, 0x83, 0xfc, 0x15, 0x14, 0x02, 0x81, 0x00,
++	0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20,
++	0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20,
++	0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20,
++	0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0xff,
++};
++static const u8 s6tnmr7_mdnie_auto_ui_2[] = {
++	0xba, 0x09, 0x05, 0x9e, 0xa4, 0x5c, 0xa4, 0x64, 0x9c, 0x16, 0x42, 0xc0,
++	0xc7, 0xd0, 0x14, 0x7b, 0x00, 0xd2, 0x0f, 0xfc, 0x00, 0x03, 0xff, 0xfc,
++	0x03, 0xfc, 0x03, 0xff, 0xff, 0xff, 0xfc, 0x03, 0xff, 0xe4, 0x03, 0xfc,
++	0x03, 0xfc, 0x00, 0x03, 0xff, 0xfc, 0x03, 0xfc, 0x03, 0xfc, 0x00, 0x03,
++	0xff, 0xfc, 0x03, 0xfc, 0x03, 0xfc, 0x00, 0x0f,
++};
++
+ #endif
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 9816add5c..62522322e 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -123,6 +123,8 @@ struct samsung_dsim {
+ 	bool swap_dn_dp_data;
+ 	/* Exynos5420: video stream comes compressed from the MIC */
+ 	bool mic_path;
++	/* TE-triggered frames are held off until then (command transfers) */
++	unsigned long te_hold_until;
+ 	int state;
+ 	struct drm_property *brightness;
+ 	struct completion completed;

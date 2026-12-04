@@ -1,0 +1,46 @@
+From d2eca44f64703664fbf445c82f085f738d3d8a32 Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 05:27:29 +0100
+Subject: [PATCH 14/47] media: s5p-mfc: signal SOURCE_CHANGE after the initial
+ header parse
+
+The stateful decoder interface expects V4L2_EVENT_SOURCE_CHANGE once the
+stream format is known; s5p-mfc only sent it on resolution changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../media/platform/samsung/s5p-mfc/s5p_mfc.c   | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index e256d3322..2ff88f378 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -540,10 +540,24 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
+ 		if (FW_HAS_E_MIN_SCRATCH_BUF(dev))
+ 			ctx->scratch_buf_size = s5p_mfc_hw_call(dev->mfc_ops,
+ 						get_min_scratch_buf_size, dev);
+-		if (ctx->img_width == 0 || ctx->img_height == 0)
++		if (ctx->img_width == 0 || ctx->img_height == 0) {
+ 			ctx->state = MFCINST_ERROR;
+-		else
++		} else {
++			/*
++			 * Signal the initial resolution like a stateful
++			 * decoder should; a resolution change already sent
++			 * its event when entering RES_CHANGE_END.
++			 */
++			static const struct v4l2_event ev_src_ch = {
++				.type = V4L2_EVENT_SOURCE_CHANGE,
++				.u.src_change.changes =
++					V4L2_EVENT_SRC_CH_RESOLUTION,
++			};
++
++			if (ctx->state == MFCINST_GOT_INST)
++				v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+ 			ctx->state = MFCINST_HEAD_PARSED;
++		}
+ 
+ 		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
+ 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&

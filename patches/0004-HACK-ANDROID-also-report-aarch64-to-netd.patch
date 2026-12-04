@@ -1,0 +1,29 @@
+From 5846bbfcfea0bc02eab517b6da995e37c78a414d Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Tue, 1 Dec 2026 03:35:41 +0100
+Subject: [PATCH 04/47] HACK: ANDROID: also report aarch64 to netd
+
+netd's getsockoptTest() (BpfHandler::init) aborts on a native 32-bit
+kernel and is skipped for 32-bit userspace on a 64-bit kernel.  Report
+aarch64 to netd too so it agrees with bpfloader (32-on-64).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ kernel/sys.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 34bb04e4a..2479e2e81 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1386,7 +1386,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ 	 */
+ 	if (!strcmp(current->comm, "bpfloader") ||
+ 	    !strcmp(current->comm, "netbpfload") ||
+-	    !strcmp(current->comm, "NetBpfLoad")) {
++	    !strcmp(current->comm, "NetBpfLoad") ||
++	    !strcmp(current->comm, "netd")) {
+ 		static const char fake_machine[] = "aarch64";
+ 
+ 		if (copy_to_user(name->machine, fake_machine, sizeof(fake_machine)))

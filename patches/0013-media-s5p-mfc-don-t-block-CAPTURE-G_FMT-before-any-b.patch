@@ -1,0 +1,31 @@
+From b8713512bd3c374503f6901148f27c76b627497a Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 05:20:54 +0100
+Subject: [PATCH 13/47] media: s5p-mfc: don't block CAPTURE G_FMT before any
+ bitstream
+
+Waiting for SEQ_DONE only makes sense once an OUTPUT buffer is queued;
+otherwise it just times out after a second.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+index e717dcb32..24aa95840 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+@@ -357,6 +357,11 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 
+ 	mfc_debug_enter();
+ 	pix_mp = &f->fmt.pix_mp;
++	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    ctx->state == MFCINST_GOT_INST && ctx->src_queue_cnt == 0) {
++		/* Nothing to parse yet: the format is not known */
++		return -EINVAL;
++	}
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+ 	    (ctx->state == MFCINST_GOT_INST || ctx->state ==
+ 						MFCINST_RES_CHANGE_END)) {

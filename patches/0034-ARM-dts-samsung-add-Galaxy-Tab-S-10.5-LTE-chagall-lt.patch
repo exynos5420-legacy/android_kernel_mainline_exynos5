@@ -1,0 +1,124 @@
+From c163a53948545de68d4b9e201ff9ed31f8baddc6 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 00:34:45 +0100
+Subject: [PATCH 34/47] ARM: dts: samsung: add Galaxy Tab S 10.5 LTE
+ (chagall-lte)
+
+SM-T805: chagall-wifi plus the LTE compatible, and the Exynos5420 fixes
+from the SM-P900: SDIO WLAN in PIO mode (IDMAC wedge) and eMMC power-off
+notification. Display, touch, audio and the modem are not described yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ arch/arm/boot/dts/samsung/Makefile            |  1 +
+ .../dts/samsung/exynos5420-chagall-lte.dts    | 88 +++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+ create mode 100644 arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+
+diff --git a/arch/arm/boot/dts/samsung/Makefile b/arch/arm/boot/dts/samsung/Makefile
+index 62ade64c4..72e4a7b32 100644
+--- a/arch/arm/boot/dts/samsung/Makefile
++++ b/arch/arm/boot/dts/samsung/Makefile
+@@ -37,6 +37,7 @@ dtb-$(CONFIG_ARCH_EXYNOS5) += \
+ 	exynos5420-arndale-octa.dtb \
+ 	exynos5420-peach-pit.dtb \
+ 	exynos5420-smdk5420.dtb \
++	exynos5420-chagall-lte.dtb \
+ 	exynos5420-chagall-wifi.dtb \
+ 	exynos5420-klimt-lte.dtb \
+ 	exynos5420-klimt-wifi.dtb \
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+new file mode 100644
+index 000000000..be829f46c
+--- /dev/null
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Samsung's Exynos5420 Chagall LTE board device tree source
++ *
++ * Copyright (c) 2012-2013 Samsung Electronics Co., Ltd.
++ *		http://www.samsung.com
++ * Copyright (c) 2022 Henrik Grimler
++ */
++
++/dts-v1/;
++#include "exynos5420-galaxy-tab-common.dtsi"
++
++/ {
++	model = "Samsung Chagall LTE based on Exynos5420";
++	compatible = "samsung,chagall-lte", "samsung,exynos5420", \
++		     "samsung,exynos5";
++};
++
++&ldo15_reg {
++	/* Unused */
++	regulator-name = "VDD_LDO15";
++	regulator-min-microvolt = <3300000>;
++	regulator-max-microvolt = <3300000>;
++};
++
++&ldo17_reg {
++	regulator-name = "VDD_IRLED_3V3";
++	regulator-min-microvolt = <3300000>;
++	regulator-max-microvolt = <3350000>;
++	regulator-always-on;
++	regulator-boot-on;
++
++	regulator-state-mem {
++		regulator-off-in-suspend;
++	};
++};
++
++&ldo28_reg {
++	/* Unused */
++	regulator-name = "VDD_LDO28";
++	regulator-min-microvolt = <3300000>;
++	regulator-max-microvolt = <3300000>;
++};
++
++&ldo29_reg {
++	regulator-name = "VDD_TCON_1V8";
++	regulator-min-microvolt = <1900000>;
++	regulator-max-microvolt = <1900000>;
++
++	regulator-state-mem {
++		regulator-off-in-suspend;
++	};
++};
++
++&ldo31_reg {
++	regulator-name = "VDD_GRIP_1V8";
++	regulator-min-microvolt = <1800000>;
++	regulator-max-microvolt = <1800000>;
++	regulator-always-on;
++	regulator-boot-on;
++
++	regulator-state-mem {
++		regulator-off-in-suspend;
++	};
++};
++
++&ldo32_reg {
++	regulator-name = "VDD_TSP_1V8";
++	regulator-min-microvolt = <1900000>;
++	regulator-max-microvolt = <1900000>;
++
++	regulator-state-mem {
++		regulator-off-in-suspend;
++	};
++};
++
++/*
++ * SoC-level fixes proven on the SM-P900 (same Exynos5420):
++ * - mmc_1 (SDIO WLAN): the IDMAC wedges on brcmfmac CMD53, use PIO.
++ * - mmc_0 (eMMC): power-off notification instead of CMD5 sleep.
++ */
++&mmc_0 {
++	full-pwr-cycle;
++};
++
++&mmc_1 {
++	fifo-mode;
++};

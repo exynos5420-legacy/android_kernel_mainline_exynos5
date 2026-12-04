@@ -1,0 +1,88 @@
+From 86125fe50a778170ebe5fa92da0193122f492bd3 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 00:17:28 +0100
+Subject: [PATCH 32/47] iommu/exynos: no SysMMU block for read-only masters
+
+Add the "samsung,read-only-master" property: TLB invalidations of such a
+SysMMU skip sysmmu_block(). A master that only reads (display scanout)
+can at worst fetch a freed page through a stale translation, never write
+it, while blocking the FIMD SysMMU on every buffer free stalls scanout.
+Set it for the SM-P900 FIMD1 SysMMUs; writing masters keep the block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../boot/dts/samsung/exynos5420-v1a-wifi.dts   |  9 +++++++++
+ drivers/iommu/exynos-iommu.c                   | 18 +++++++++++++++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index c7c41fb3e..d20956798 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -247,6 +247,15 @@ &fimd {
+ 	samsung,num-windows = <3>;
+ };
+ 
++/* display scanout only reads: no SysMMU block for TLB invalidation */
++&sysmmu_fimd1_0 {
++	samsung,read-only-master;
++};
++
++&sysmmu_fimd1_1 {
++	samsung,read-only-master;
++};
++
+ &mmc_0 {
+ 	/*
+ 	 * Samsung BWBC3R eMMC: across a reboot after CMD5 sleep it drops the
+diff --git a/drivers/iommu/exynos-iommu.c b/drivers/iommu/exynos-iommu.c
+index 426257499..011820cf0 100644
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -294,7 +294,8 @@ struct sysmmu_drvdata {
+ 	struct clk *pclk;		/* SYSMMU's pclk clock */
+ 	struct clk *clk_master;		/* master's device clock */
+ 	spinlock_t lock;		/* lock for modifying state */
+-	bool active;			/* current status */
++	bool active;
++	bool no_block_inval;		/* read-only master: invalidate without blocking */			/* current status */
+ 	struct exynos_iommu_domain *domain; /* domain we belong to */
+ 	struct list_head domain_node;	/* node for domain clients list */
+ 	struct list_head owner_node;	/* node for owner controllers list */
+@@ -721,7 +722,9 @@ static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
+ 		if (MMU_MAJ_VER(data->version) == 2)
+ 			num_inv = min_t(unsigned int, size / SPAGE_SIZE, 64);
+ 
+-		if (sysmmu_block(data)) {
++		if (data->no_block_inval) {
++			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
++		} else if (sysmmu_block(data)) {
+ 			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
+ 			sysmmu_unblock(data);
+ 		}
+@@ -784,6 +787,13 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
+ 	spin_lock_init(&data->lock);
+ 
+ 	__sysmmu_get_version(data);
++	/*
++	 * Masters that only read (display scanout) can take TLB invalidation
++	 * without the SysMMU being blocked: a stale translation can at worst
++	 * fetch freed pages, never write them, and blocking stalls scanout.
++	 */
++	data->no_block_inval = of_property_read_bool(dev->of_node,
++						     "samsung,read-only-master");
+ 
+ 	ret = iommu_device_sysfs_add(&data->iommu, &pdev->dev, NULL,
+ 				     dev_name(data->sysmmu));
+@@ -1307,7 +1317,9 @@ static void sysmmu_tlb_flush_all(struct sysmmu_drvdata *data)
+ 	spin_lock_irqsave(&data->lock, flags);
+ 	if (data->active) {
+ 		clk_enable(data->clk_master);
+-		if (sysmmu_block(data)) {
++		if (data->no_block_inval) {
++			__sysmmu_tlb_invalidate(data);
++		} else if (sysmmu_block(data)) {
+ 			__sysmmu_tlb_invalidate(data);
+ 			sysmmu_unblock(data);
+ 		}

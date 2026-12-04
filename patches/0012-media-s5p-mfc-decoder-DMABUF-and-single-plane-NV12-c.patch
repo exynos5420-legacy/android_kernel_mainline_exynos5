@@ -1,0 +1,308 @@
+From 761de7a53dc357588bf57bd76bfabc4d8796c42e Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 05:20:01 +0100
+Subject: [PATCH 12/47] media: s5p-mfc: decoder DMABUF and single-plane NV12
+ capture
+
+Let the decoder import DMABUF on both queues (MFC sits behind its own
+sysmmu) and offer V4L2_PIX_FMT_NV12 with chroma placed right after the
+luma plane in one buffer, as used by Android v4l2_codec2 with gralloc
+buffers.  DMABUF capture buffers register their DPB address when first
+queued; INIT_BUFFERS runs once all of them are known.  The capture
+format may now be chosen after the header was parsed, so the tile mode
+is re-programmed at INIT_BUFFERS on MFC v7.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../media/platform/samsung/s5p-mfc/s5p_mfc.c  |   4 +-
+ .../platform/samsung/s5p-mfc/s5p_mfc_common.h |   1 +
+ .../platform/samsung/s5p-mfc/s5p_mfc_dec.c    | 101 +++++++++++++++---
+ .../platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c |  18 ++++
+ 4 files changed, 107 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index 97114cacf..e256d3322 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -879,7 +879,7 @@ static int s5p_mfc_open(struct file *file)
+ 	q->drv_priv = ctx;
+ 	q->lock = &dev->mfc_mutex;
+ 	if (vdev == dev->vfd_dec) {
+-		q->io_modes = VB2_MMAP;
++		q->io_modes = VB2_MMAP | VB2_DMABUF;
+ 		q->ops = get_dec_queue_ops();
+ 	} else if (vdev == dev->vfd_enc) {
+ 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+@@ -907,7 +907,7 @@ static int s5p_mfc_open(struct file *file)
+ 	q->drv_priv = ctx;
+ 	q->lock = &dev->mfc_mutex;
+ 	if (vdev == dev->vfd_dec) {
+-		q->io_modes = VB2_MMAP;
++		q->io_modes = VB2_MMAP | VB2_DMABUF;
+ 		q->ops = get_dec_queue_ops();
+ 	} else if (vdev == dev->vfd_enc) {
+ 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index 58dc17680..2dd03f079 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -681,6 +681,7 @@ struct s5p_mfc_ctx {
+ 	int src_bufs_cnt;
+ 	struct s5p_mfc_buf dst_bufs[MFC_MAX_BUFFERS];
+ 	int dst_bufs_cnt;
++	unsigned long dst_bufs_registered;
+ 
+ 	unsigned int sequence;
+ 	unsigned long dec_dst_flag;
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+index aa15f0939..e717dcb32 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+@@ -42,6 +42,13 @@ static const struct s5p_mfc_fmt formats[] = {
+ 		.num_planes	= 2,
+ 		.versions	= MFC_V5_BIT,
+ 	},
++	{
++		.fourcc		= V4L2_PIX_FMT_NV12,
++		.codec_mode	= S5P_MFC_CODEC_NONE,
++		.type		= MFC_FMT_RAW,
++		.num_planes	= 1,
++		.versions	= MFC_V6_BIT | MFC_V7_BIT,
++	},
+ 	{
+ 		.fourcc		= V4L2_PIX_FMT_NV12M,
+ 		.codec_mode	= S5P_MFC_CODEC_NONE,
+@@ -377,6 +384,12 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 		pix_mp->plane_fmt[0].sizeimage = ctx->luma_size;
+ 		pix_mp->plane_fmt[1].bytesperline = ctx->stride[1];
+ 		pix_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
++		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12) {
++			/* chroma follows luma; height covers the padded luma */
++			pix_mp->height = ctx->luma_size / ctx->stride[0];
++			pix_mp->plane_fmt[0].sizeimage =
++				ctx->luma_size + ctx->chroma_size;
++		}
+ 		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M) {
+ 			pix_mp->plane_fmt[2].bytesperline = ctx->stride[2];
+@@ -452,15 +465,28 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 	pix_mp = &f->fmt.pix_mp;
+ 	if (ret)
+ 		return ret;
++	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    !vb2_is_streaming(&ctx->vq_dst) &&
++	    ctx->capture_state == QUEUE_FREE) {
++		/* dst_fmt is validated by call to vidioc_try_fmt */
++		ctx->dst_fmt = find_format(f, MFC_FMT_RAW);
++		if (ctx->state >= MFCINST_HEAD_PARSED &&
++		    ctx->state < MFCINST_ABORT) {
++			s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
++			ret = 0;
++			mfc_debug_leave();
++			return vidioc_g_fmt(file, priv, f);
++		}
++		ret = 0;
++		goto out;
++	}
+ 	if (vb2_is_streaming(&ctx->vq_src) || vb2_is_streaming(&ctx->vq_dst)) {
+ 		v4l2_err(&dev->v4l2_dev, "%s queue busy\n", __func__);
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+-		/* dst_fmt is validated by call to vidioc_try_fmt */
+-		ctx->dst_fmt = find_format(f, MFC_FMT_RAW);
+-		ret = 0;
++		ret = -EBUSY;
+ 		goto out;
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		/* src_fmt is validated by call to vidioc_try_fmt */
+@@ -553,6 +579,7 @@ static int reqbufs_capture(struct s5p_mfc_dev *dev, struct s5p_mfc_ctx *ctx,
+ 			goto out;
+ 		s5p_mfc_hw_call(dev->mfc_ops, release_codec_buffers, ctx);
+ 		ctx->dst_bufs_cnt = 0;
++		ctx->dst_bufs_registered = 0;
+ 	} else if (ctx->capture_state == QUEUE_FREE) {
+ 		WARN_ON(ctx->dst_bufs_cnt != 0);
+ 		mfc_debug(2, "Allocating %d buffers for CAPTURE queue\n",
+@@ -574,6 +601,16 @@ static int reqbufs_capture(struct s5p_mfc_dev *dev, struct s5p_mfc_ctx *ctx,
+ 			goto out;
+ 		}
+ 
++		if (reqbufs->memory == V4L2_MEMORY_DMABUF) {
++			/*
++			 * The DPB is programmed once with all buffer
++			 * addresses; wait until every buffer was queued.
++			 */
++			ctx->dst_bufs_cnt = 0;
++			ctx->dst_bufs_registered = 0;
++			goto out;
++		}
++
+ 		WARN_ON(ctx->dst_bufs_cnt != ctx->total_dpb_count);
+ 		ctx->capture_state = QUEUE_BUFS_MMAPED;
+ 
+@@ -600,8 +637,9 @@ static int vidioc_reqbufs(struct file *file, void *priv,
+ 	struct s5p_mfc_dev *dev = video_drvdata(file);
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 
+-	if (reqbufs->memory != V4L2_MEMORY_MMAP) {
+-		mfc_debug(2, "Only V4L2_MEMORY_MMAP is supported\n");
++	if (reqbufs->memory != V4L2_MEMORY_MMAP &&
++	    reqbufs->memory != V4L2_MEMORY_DMABUF) {
++		mfc_debug(2, "Only MMAP and DMABUF are supported\n");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -623,8 +661,9 @@ static int vidioc_querybuf(struct file *file, void *priv,
+ 	int ret;
+ 	int i;
+ 
+-	if (buf->memory != V4L2_MEMORY_MMAP) {
+-		mfc_err("Only mmapped buffers can be used\n");
++	if (buf->memory != V4L2_MEMORY_MMAP &&
++	    buf->memory != V4L2_MEMORY_DMABUF) {
++		mfc_err("Only MMAP and DMABUF buffers can be used\n");
+ 		return -EINVAL;
+ 	}
+ 	mfc_debug(2, "State: %d, buf->type: %d\n", ctx->state, buf->type);
+@@ -634,8 +673,10 @@ static int vidioc_querybuf(struct file *file, void *priv,
+ 	} else if (ctx->state == MFCINST_RUNNING &&
+ 			buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		ret = vb2_querybuf(&ctx->vq_dst, buf);
+-		for (i = 0; i < buf->length; i++)
+-			buf->m.planes[i].m.mem_offset += DST_QUEUE_OFF_BASE;
++		if (buf->memory == V4L2_MEMORY_MMAP)
++			for (i = 0; i < buf->length; i++)
++				buf->m.planes[i].m.mem_offset +=
++							DST_QUEUE_OFF_BASE;
+ 	} else {
+ 		mfc_err("vidioc_querybuf called in an inappropriate state\n");
+ 		ret = -EINVAL;
+@@ -976,7 +1017,7 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
+ 			mfc_err("invalid format\n");
+ 			return -EINVAL;
+ 		}
+-		*plane_count = format->comp_planes;
++		*plane_count = format->mem_planes;
+ 
+ 		/* Setup buffer count */
+ 		if (*buf_count < ctx->pb_count)
+@@ -996,6 +1037,8 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
+ 	    vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		psize[0] = ctx->luma_size;
+ 		psize[1] = ctx->chroma_size;
++		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12)
++			psize[0] = ctx->luma_size + ctx->chroma_size;
+ 		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M)
+ 			psize[2] = ctx->chroma_size_1;
+@@ -1025,8 +1068,16 @@ static int s5p_mfc_buf_init(struct vb2_buffer *vb)
+ 	unsigned int i;
+ 
+ 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+-		if (ctx->capture_state == QUEUE_BUFS_MMAPED)
++		bool dmabuf = vq->memory == VB2_MEMORY_DMABUF;
++		bool single = ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12;
++
++		i = vb->index;
++		if (ctx->capture_state == QUEUE_BUFS_MMAPED) {
++			if (dmabuf && ctx->dst_bufs[i].cookie.raw.luma !=
++			    vb2_dma_contig_plane_dma_addr(vb, 0))
++				mfc_err("DPB buffer %u replaced after init\n", i);
+ 			return 0;
++		}
+ 		for (i = 0; i < ctx->dst_fmt->num_planes; i++) {
+ 			if (IS_ERR_OR_NULL(ERR_PTR(
+ 					vb2_dma_contig_plane_dma_addr(vb, i)))) {
+@@ -1034,7 +1085,13 @@ static int s5p_mfc_buf_init(struct vb2_buffer *vb)
+ 				return -EINVAL;
+ 			}
+ 		}
+-		if (vb2_plane_size(vb, 0) < ctx->luma_size ||
++		if (single) {
++			if (vb2_plane_size(vb, 0) <
++			    ctx->luma_size + ctx->chroma_size) {
++				mfc_err("Plane buffer (CAPTURE) is too small\n");
++				return -EINVAL;
++			}
++		} else if (vb2_plane_size(vb, 0) < ctx->luma_size ||
+ 			vb2_plane_size(vb, 1) < ctx->chroma_size) {
+ 			mfc_err("Plane buffer (CAPTURE) is too small\n");
+ 			return -EINVAL;
+@@ -1050,21 +1107,35 @@ static int s5p_mfc_buf_init(struct vb2_buffer *vb)
+ 		ctx->dst_bufs[i].b = vbuf;
+ 		ctx->dst_bufs[i].cookie.raw.luma =
+ 					vb2_dma_contig_plane_dma_addr(vb, 0);
+-		ctx->dst_bufs[i].cookie.raw.chroma =
++		if (single)
++			ctx->dst_bufs[i].cookie.raw.chroma =
++				ctx->dst_bufs[i].cookie.raw.luma +
++				ctx->luma_size;
++		else
++			ctx->dst_bufs[i].cookie.raw.chroma =
+ 					vb2_dma_contig_plane_dma_addr(vb, 1);
+ 		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M) {
+ 			ctx->dst_bufs[i].cookie.raw.chroma_1 =
+ 					vb2_dma_contig_plane_dma_addr(vb, 2);
+ 		}
+-		ctx->dst_bufs_cnt++;
++		if (dmabuf) {
++			if (!test_and_set_bit(i, &ctx->dst_bufs_registered))
++				ctx->dst_bufs_cnt++;
++			if (ctx->capture_state == QUEUE_BUFS_REQUESTED &&
++			    ctx->dst_bufs_cnt == ctx->total_dpb_count)
++				ctx->capture_state = QUEUE_BUFS_MMAPED;
++		} else {
++			ctx->dst_bufs_cnt++;
++		}
+ 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		if (IS_ERR_OR_NULL(ERR_PTR(
+ 					vb2_dma_contig_plane_dma_addr(vb, 0)))) {
+ 			mfc_err("Plane memory not allocated\n");
+ 			return -EINVAL;
+ 		}
+-		if (vb2_plane_size(vb, 0) < ctx->dec_src_buf_size) {
++		if (vq->memory != VB2_MEMORY_DMABUF &&
++		    vb2_plane_size(vb, 0) < ctx->dec_src_buf_size) {
+ 			mfc_err("Plane buffer (OUTPUT) is too small\n");
+ 			return -EINVAL;
+ 		}
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+index 98f8292b3..8853ba59a 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+@@ -494,6 +494,13 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
+ 			ctx->img_height, ctx->buf_width, ctx->buf_height);
+ 
+ 	switch (ctx->dst_fmt->fourcc) {
++	case V4L2_PIX_FMT_NV12:
++		/* single buffer: chroma at luma_size, half the luma rows */
++		ctx->stride[0] = ALIGN(ctx->img_width, S5P_FIMV_NV12MT_HALIGN_V6);
++		ctx->stride[1] = ctx->stride[0];
++		ctx->luma_size = calc_plane(ctx->stride[0], ctx->img_height);
++		ctx->chroma_size = ctx->luma_size / 2;
++		break;
+ 	case V4L2_PIX_FMT_NV12M:
+ 	case V4L2_PIX_FMT_NV21M:
+ 		ctx->stride[0] = ALIGN(ctx->img_width, S5P_FIMV_NV12MT_HALIGN_V6);
+@@ -621,6 +628,17 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
+ 	mfc_debug(2, "Total DPB COUNT: %d\n", ctx->total_dpb_count);
+ 	mfc_debug(2, "Setting display delay to %d\n", ctx->display_delay);
+ 
++	if (IS_MFCV7_PLUS(dev) || IS_MFCV6_V2(dev)) {
++		unsigned int opt = 0;
++
++		if (ctx->codec_mode == S5P_MFC_CODEC_MPEG4_DEC)
++			opt |= ctx->loop_filter_mpeg4 <<
++				S5P_FIMV_D_OPT_LF_CTRL_SHIFT_V6;
++		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16)
++			opt |= 0x1 << S5P_FIMV_D_OPT_TILE_MODE_SHIFT_V6;
++		writel(opt, mfc_regs->d_init_buffer_options);
++	}
++
+ 	writel(ctx->total_dpb_count, mfc_regs->d_num_dpb);
+ 	writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
+ 	writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);

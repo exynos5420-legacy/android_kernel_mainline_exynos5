@@ -1,0 +1,32 @@
+From f3bbe424c2dd2945efb90d710eca6a69bd8607f3 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 18:35:10 +0100
+Subject: [PATCH 23/47] mmc: dw_mmc: honor fifo-mode to force PIO
+
+Some boards need a host to stay in PIO even though the IP has an IDMAC.
+On the SM-P900 the BCM4354 SDIO WLAN wedges the IDMAC: a CMD53 moves all
+its bytes (TCBCNT == BYTCNT), DTO arrives, but the descriptor chain never
+completes, so the request waits forever and the DTO timer is not armed.
+Let the device tree request PIO with "fifo-mode".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/mmc/host/dw_mmc.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/mmc/host/dw_mmc.c b/drivers/mmc/host/dw_mmc.c
+index 90cc41901..7fdb21af5 100644
+--- a/drivers/mmc/host/dw_mmc.c
++++ b/drivers/mmc/host/dw_mmc.c
+@@ -3098,6 +3098,10 @@ static void dw_mci_init_dma(struct dw_mci *host)
+ 	* simpler request/acknowledge handshake mechanism and both of them
+ 	* are regarded as external dma master for dw_mmc.
+ 	*/
++	/* Board asks for PIO (e.g. SDIO WLAN that wedges the IDMAC) */
++	if (device_property_read_bool(dev, "fifo-mode"))
++		goto no_dma;
++
+ 	host->use_dma = SDMMC_GET_TRANS_MODE(mci_readl(host, HCON));
+ 	if (host->use_dma == DMA_INTERFACE_IDMA) {
+ 		host->use_dma = TRANS_MODE_IDMAC;

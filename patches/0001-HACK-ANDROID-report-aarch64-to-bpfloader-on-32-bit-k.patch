@@ -1,0 +1,64 @@
+From 156d3c8f5aec31eb1958b4ab92a851d9ccad1583 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Mon, 30 Nov 2026 13:49:21 +0100
+Subject: [PATCH 01/47] HACK: ANDROID: report aarch64 to bpfloader on 32-bit
+ kernels
+
+Port of acroreiser's smdk4412 3.4 hack (2d42be893c71): Android 25Q2+
+NetBpfLoad refuses to run on a 32-bit kernel ("Android 25Q2 requires
+64 bit kernel").  With CONFIG_ANDROID_SPOOF_BPF_KERNEL_BITNESS, newuname
+reports machine "aarch64" to bpfloader / netbpfload only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FoF8jhmqE8WdREzhwz5m7P
+---
+ init/Kconfig | 10 ++++++++++
+ kernel/sys.c | 14 ++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/init/Kconfig b/init/Kconfig
+index 1858e55bf..669227b27 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -266,6 +266,16 @@ config LOCALVERSION
+ 	  object and source tree, in that order.  Your total string can
+ 	  be a maximum of 64 characters.
+ 
++config ANDROID_SPOOF_BPF_KERNEL_BITNESS
++	bool "Report aarch64 to Android's bpfloader on 32-bit kernels"
++	depends on !64BIT
++	help
++	  HACK: Android 25Q2+ bpfloader / NetBpfLoad abort with "requires 64
++	  bit kernel".  Report "aarch64" as uname machine to those processes
++	  only.  Needed to run current Android on 32-bit ARM devices.
++
++	  If unsure, say N.
++
+ config LOCALVERSION_AUTO
+ 	bool "Automatically append version information to the version string"
+ 	default y
+diff --git a/kernel/sys.c b/kernel/sys.c
+index bc89bd133..7e82f43e9 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1365,6 +1365,20 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ 		return -EFAULT;
+ 	if (override_architecture(name))
+ 		return -EFAULT;
++#ifdef CONFIG_ANDROID_SPOOF_BPF_KERNEL_BITNESS
++	/*
++	 * HACK: Android's bpfloader / NetBpfLoad (25Q2+) refuse to run on a
++	 * 32-bit kernel.  Tell only them that this is aarch64.
++	 */
++	if (!strcmp(current->comm, "bpfloader") ||
++	    !strcmp(current->comm, "netbpfload") ||
++	    !strcmp(current->comm, "NetBpfLoad")) {
++		static const char fake_machine[] = "aarch64";
++
++		if (copy_to_user(name->machine, fake_machine, sizeof(fake_machine)))
++			return -EFAULT;
++	}
++#endif
+ 	return 0;
+ }
+ 

@@ -1,0 +1,91 @@
+From 75be401e81c61910655744b718435e92463cbd77 Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 05:44:02 +0100
+Subject: [PATCH 16/47] media: s5p-mfc: honour OUTPUT data_offset on MFC v6+,
+ NV12 payload
+
+Codec2 hands bitstream as a window into a larger dmabuf: start the CPB
+read at data_offset and size the stream from there.  Report the full
+luma+chroma payload for single-plane NV12 capture buffers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c   | 14 ++++++++++----
+ .../platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c      | 14 ++++++++++----
+ 2 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index 2ff88f378..775ae1921 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -352,8 +352,12 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
+ 			else
+ 				dst_buf->b->field =
+ 							V4L2_FIELD_INTERLACED;
+-			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
+-						ctx->luma_size);
++			if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12)
++				vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
++					ctx->luma_size + ctx->chroma_size);
++			else
++				vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
++					ctx->luma_size);
+ 			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1,
+ 						ctx->chroma_size);
+ 			clear_bit(dst_buf->b->vb2_buf.index,
+@@ -439,7 +443,8 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
+ 		if (ctx->codec_mode != S5P_MFC_CODEC_H264_DEC &&
+ 			ctx->codec_mode != S5P_MFC_CODEC_VP8_DEC &&
+ 			ctx->consumed_stream + STUFF_BYTE <
+-			src_buf->b->vb2_buf.planes[0].bytesused) {
++			src_buf->b->vb2_buf.planes[0].bytesused -
++			src_buf->b->vb2_buf.planes[0].data_offset) {
+ 			/* Run MFC again on the same buffer */
+ 			mfc_debug(2, "Running again the same buffer\n");
+ 			ctx->after_packed_pb = 1;
+@@ -568,7 +573,8 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
+ 					struct s5p_mfc_buf, list);
+ 			if (s5p_mfc_hw_call(dev->mfc_ops, get_consumed_stream,
+ 						dev) <
+-					src_buf->b->vb2_buf.planes[0].bytesused)
++					src_buf->b->vb2_buf.planes[0].bytesused -
++					src_buf->b->vb2_buf.planes[0].data_offset)
+ 				ctx->head_processed = 0;
+ 			else
+ 				ctx->head_processed = 1;
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+index 8853ba59a..12d9b3c96 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+@@ -1992,11 +1992,15 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
+ 	temp_vb->flags |= MFC_BUF_FLAG_USED;
+ 	s5p_mfc_set_dec_stream_buffer_v6(ctx,
+ 		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
++			temp_vb->b->vb2_buf.planes[0].data_offset +
+ 			ctx->consumed_stream,
+-			temp_vb->b->vb2_buf.planes[0].bytesused);
++			temp_vb->b->vb2_buf.planes[0].bytesused -
++			temp_vb->b->vb2_buf.planes[0].data_offset -
++			ctx->consumed_stream);
+ 
+ 	dev->curr_ctx = ctx->num;
+-	if (temp_vb->b->vb2_buf.planes[0].bytesused == 0) {
++	if (temp_vb->b->vb2_buf.planes[0].bytesused ==
++	    temp_vb->b->vb2_buf.planes[0].data_offset) {
+ 		last_frame = 1;
+ 		mfc_debug(2, "Setting ctx->state to FINISHING\n");
+ 		ctx->state = MFCINST_FINISHING;
+@@ -2079,8 +2083,10 @@ static inline void s5p_mfc_run_init_dec(struct s5p_mfc_ctx *ctx)
+ 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
+ 	mfc_debug(2, "Header size: %d\n", temp_vb->b->vb2_buf.planes[0].bytesused);
+ 	s5p_mfc_set_dec_stream_buffer_v6(ctx,
+-		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0), 0,
+-			temp_vb->b->vb2_buf.planes[0].bytesused);
++		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
++		temp_vb->b->vb2_buf.planes[0].data_offset,
++		temp_vb->b->vb2_buf.planes[0].bytesused -
++			temp_vb->b->vb2_buf.planes[0].data_offset);
+ 	dev->curr_ctx = ctx->num;
+ 	s5p_mfc_init_decode_v6(ctx);
+ }

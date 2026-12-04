@@ -1,0 +1,4521 @@
+From b5925e41fec9e00c0f678200109e6f2ae35f37cc Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 03:55:25 +0100
+Subject: [PATCH 37/47] misc: port the Trustonic MobiCore (t-base-200) driver
+ for Exynos5420
+
+GPLv2 MobiCoreDriver from the downstream Exynos5420 kernel (gud,
+tbase-200_V008_Patch3), ported to 6.18: kthread worker API, mmap lock,
+get_user_pages_remote, fd lookup, access_ok, vm_flags_set, class_create.
+SSIQ comes from a "trustonic,mobicore" DT node; fastcalls stay on CPU0.
+Used by mcDriverDaemon (/dev/mobicore, /dev/mobicore-user) for the
+fingerprint trustlets of the Galaxy Tab S.
+
+ARM: dts: chagall-lte: add the MobiCore SSIQ.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    |    8 +
+ drivers/misc/Kconfig                          |    7 +
+ drivers/misc/Makefile                         |    1 +
+ drivers/misc/mobicore/Makefile                |    5 +
+ drivers/misc/mobicore/api.c                   |  120 ++
+ drivers/misc/mobicore/arm.h                   |   73 +
+ drivers/misc/mobicore/build_tag.h             |   29 +
+ drivers/misc/mobicore/debug.h                 |   62 +
+ drivers/misc/mobicore/fastcall.h              |  171 ++
+ drivers/misc/mobicore/logging.c               |  352 ++++
+ drivers/misc/mobicore/logging.h               |   28 +
+ drivers/misc/mobicore/main.c                  | 1450 +++++++++++++++++
+ drivers/misc/mobicore/main.h                  |  150 ++
+ drivers/misc/mobicore/mem.c                   |  703 ++++++++
+ drivers/misc/mobicore/mem.h                   |  128 ++
+ drivers/misc/mobicore/ops.c                   |  290 ++++
+ drivers/misc/mobicore/ops.h                   |   32 +
+ .../platforms/EXYNOS_5420_STD/platform.h      |   13 +
+ drivers/misc/mobicore/pm.c                    |  297 ++++
+ drivers/misc/mobicore/pm.h                    |   43 +
+ drivers/misc/mobicore/public/mc_kernel_api.h  |   77 +
+ drivers/misc/mobicore/public/mc_linux.h       |  237 +++
+ drivers/misc/mobicore/public/version.h        |   36 +
+ 23 files changed, 4312 insertions(+)
+ create mode 100644 drivers/misc/mobicore/Makefile
+ create mode 100644 drivers/misc/mobicore/api.c
+ create mode 100644 drivers/misc/mobicore/arm.h
+ create mode 100644 drivers/misc/mobicore/build_tag.h
+ create mode 100644 drivers/misc/mobicore/debug.h
+ create mode 100644 drivers/misc/mobicore/fastcall.h
+ create mode 100644 drivers/misc/mobicore/logging.c
+ create mode 100644 drivers/misc/mobicore/logging.h
+ create mode 100644 drivers/misc/mobicore/main.c
+ create mode 100644 drivers/misc/mobicore/main.h
+ create mode 100644 drivers/misc/mobicore/mem.c
+ create mode 100644 drivers/misc/mobicore/mem.h
+ create mode 100644 drivers/misc/mobicore/ops.c
+ create mode 100644 drivers/misc/mobicore/ops.h
+ create mode 100644 drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
+ create mode 100644 drivers/misc/mobicore/pm.c
+ create mode 100644 drivers/misc/mobicore/pm.h
+ create mode 100644 drivers/misc/mobicore/public/mc_kernel_api.h
+ create mode 100644 drivers/misc/mobicore/public/mc_linux.h
+ create mode 100644 drivers/misc/mobicore/public/version.h
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index 3d201a978..a20762386 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -146,3 +146,11 @@ fingerprint {
+ 		pinctrl-0 = <&spi1_bus>;
+ 	};
+ };
++
++/* Trustonic MobiCore (t-base-200): notification interrupt SSIQ */
++/ {
++	mobicore {
++		compatible = "trustonic,mobicore";
++		interrupts = <GIC_SPI 223 IRQ_TYPE_EDGE_RISING>;
++	};
++};
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 8c6e1e0d3..d2d8c2ca4 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -668,5 +668,12 @@ config FINGERPRINT_VFS61XX
+ 	  sensor of the Samsung Galaxy Tab S, whose SPI bus is owned by the
+ 	  MobiCore secure world.
+ 
++config MOBICORE_DRIVER
++	tristate "Trustonic MobiCore (t-base-200) driver"
++	depends on ARM && OF && NET && UNIX
++	help
++	  Driver for the Trustonic MobiCore/t-base TEE of Samsung Exynos5420
++	  devices (/dev/mobicore, /dev/mobicore-user), used by mcDriverDaemon.
++
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index f4cb481cb..b50e252aa 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -76,3 +76,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_FINGERPRINT_VFS61XX)	+= vfs61xx.o
++obj-$(CONFIG_MOBICORE_DRIVER)	+= mobicore/
+diff --git a/drivers/misc/mobicore/Makefile b/drivers/misc/mobicore/Makefile
+new file mode 100644
+index 000000000..f1914e9a9
+--- /dev/null
++++ b/drivers/misc/mobicore/Makefile
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0-only
++ccflags-y += -include $(src)/build_tag.h -I$(src) -I$(src)/public \
++	-I$(src)/platforms/EXYNOS_5420_STD -DNDEBUG -DMC_ARCH_EXTENSION_SEC -Wno-error
++obj-$(CONFIG_MOBICORE_DRIVER) += mcdrv.o
++mcdrv-y := logging.o ops.o mem.o api.o pm.o main.o
+diff --git a/drivers/misc/mobicore/api.c b/drivers/misc/mobicore/api.c
+new file mode 100644
+index 000000000..3c00fd65c
+--- /dev/null
++++ b/drivers/misc/mobicore/api.c
+@@ -0,0 +1,120 @@
++/* MobiCore driver module.(interface to the secure world SWD)
++ * MobiCore Driver Kernel Module.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#include <linux/module.h>
++
++#include "main.h"
++#include "mem.h"
++#include "debug.h"
++
++
++/*
++ * Map a virtual memory buffer structure to Mobicore
++ * @param instance
++ * @param addr		address of the buffer(NB it must be kernel virtual!)
++ * @param len		buffer length
++ * @param handle	pointer to handle
++ * @param phys_wsm_l2_table	pointer to physical L2 table(?)
++ *
++ * @return 0 if no error
++ *
++ */
++int mobicore_map_vmem(struct mc_instance *instance, void *addr,
++	uint32_t len, uint32_t *handle, uint32_t *phys)
++{
++	return mc_register_wsm_l2(instance, (uint32_t)addr, len,
++		handle, phys);
++}
++EXPORT_SYMBOL(mobicore_map_vmem);
++
++/*
++ * Unmap a virtual memory buffer from mobicore
++ * @param instance
++ * @param handle
++ *
++ * @return 0 if no error
++ *
++ */
++int mobicore_unmap_vmem(struct mc_instance *instance, uint32_t handle)
++{
++	return mc_unregister_wsm_l2(instance, handle);
++}
++EXPORT_SYMBOL(mobicore_unmap_vmem);
++
++/*
++ * Free a WSM buffer allocated with mobicore_allocate_wsm
++ * @param instance
++ * @param handle		handle of the buffer
++ *
++ * @return 0 if no error
++ *
++ */
++int mobicore_free_wsm(struct mc_instance *instance, uint32_t handle)
++{
++	return mc_free_buffer(instance, handle);
++}
++EXPORT_SYMBOL(mobicore_free_wsm);
++
++
++/*
++ * Allocate WSM for given instance
++ *
++ * @param instance		instance
++ * @param requested_size		size of the WSM
++ * @param handle		pointer where the handle will be saved
++ * @param virt_kernel_addr	pointer for the kernel virtual address
++ * @param phys_addr		pointer for the physical address
++ *
++ * @return error code or 0 for success
++ */
++int mobicore_allocate_wsm(struct mc_instance *instance,
++	unsigned long requested_size, uint32_t *handle, void **virt_kernel_addr,
++	void **phys_addr)
++{
++	struct mc_buffer *buffer = NULL;
++
++	/* Setup the WSM buffer structure! */
++	if (mc_get_buffer(instance, &buffer, requested_size))
++		return -EFAULT;
++
++	*handle = buffer->handle;
++	*phys_addr = buffer->phys;
++	*virt_kernel_addr = buffer->addr;
++	return 0;
++}
++EXPORT_SYMBOL(mobicore_allocate_wsm);
++
++/*
++ * Initialize a new mobicore API instance object
++ *
++ * @return Instance or NULL if no allocation was possible.
++ */
++struct mc_instance *mobicore_open(void)
++{
++	struct mc_instance *instance = mc_alloc_instance();
++
++	if (instance)
++		instance->admin = true;
++
++	return instance;
++}
++EXPORT_SYMBOL(mobicore_open);
++
++/*
++ * Release a mobicore instance object and all objects related to it
++ * @param instance instance
++ * @return 0 if Ok or -E ERROR
++ */
++int mobicore_release(struct mc_instance *instance)
++{
++	return mc_release_instance(instance);
++}
++EXPORT_SYMBOL(mobicore_release);
++
+diff --git a/drivers/misc/mobicore/arm.h b/drivers/misc/mobicore/arm.h
+new file mode 100644
+index 000000000..439feed13
+--- /dev/null
++++ b/drivers/misc/mobicore/arm.h
+@@ -0,0 +1,73 @@
++/*
++ * MobiCore driver module.(interface to the secure world SWD)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_ARM_H_
++#define _MC_ARM_H_
++
++#include "debug.h"
++
++/*
++ * ARM Trustzone specific masks and modes
++ * Vanilla Linux is unaware of TrustZone extension.
++ * I.e. arch/arm/include/asm/ptrace.h does not define monitor mode.
++ * Also TZ bits in cpuid are not defined, ARM port uses magic numbers,
++ * see arch/arm/kernel/setup.c
++ */
++#define ARM_MONITOR_MODE		(0b10110)
++#define ARM_SECURITY_EXTENSION_MASK	(0x30)
++
++/* check if CPU supports the ARM TrustZone Security Extensions */
++inline bool has_security_extensions(void)
++{
++	u32 fea = 0;
++	asm volatile(
++		"mrc p15, 0, %[fea], cr0, cr1, 0" :
++		[fea]"=r" (fea));
++
++	MCDRV_DBG_VERBOSE(mcd, "CPU Features: 0x%X", fea);
++
++	/*
++	 * If the CPU features ID has 0 for security features then the CPU
++	 * doesn't support TrustZone at all!
++	 */
++	if ((fea & ARM_SECURITY_EXTENSION_MASK) == 0)
++		return false;
++
++	return true;
++}
++
++/* check if running in secure mode */
++inline bool is_secure_mode(void)
++{
++	u32 cpsr = 0;
++	u32 nsacr = 0;
++
++	asm volatile(
++		"mrc	p15, 0, %[nsacr], cr1, cr1, 2\n"
++		"mrs %[cpsr], cpsr\n" :
++		[nsacr]"=r" (nsacr),
++		[cpsr]"=r"(cpsr));
++
++	MCDRV_DBG_VERBOSE(mcd, "CPRS.M = set to 0x%X\n", cpsr & MODE_MASK);
++	MCDRV_DBG_VERBOSE(mcd, "SCR.NS = set to 0x%X\n", nsacr);
++
++	/*
++	 * If the NSACR contains the reset value(=0) then most likely we are
++	 * running in Secure MODE.
++	 * If the cpsr mode is set to monitor mode then we cannot load!
++	 */
++	if (nsacr == 0 || ((cpsr & MODE_MASK) == ARM_MONITOR_MODE))
++		return true;
++
++	return false;
++}
++
++#endif /* _MC_ARM_H_ */
+diff --git a/drivers/misc/mobicore/build_tag.h b/drivers/misc/mobicore/build_tag.h
+new file mode 100644
+index 000000000..468129522
+--- /dev/null
++++ b/drivers/misc/mobicore/build_tag.h
+@@ -0,0 +1,29 @@
++/** Build tag created during build by ./Out/_build/_src/Scripts/trunk/00039765/Out/setBuildTag.sh.
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *	notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *	notice, this list of conditions and the following disclaimer in the
++ *	documentation and/or other materials provided with the distribution.
++ * 3. The name of the author may not be used to endorse or promote
++ *	products derived from this software without specific prior
++ *	written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AS IS'' AND ANY EXPRESS
++ * OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
++ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
++ * GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++#define MOBICORE_COMPONENT_BUILD_TAG \
++		"*** SAMSUNG_Exynos5420_Release_tbase-200_V008_Patch3 ###"
+diff --git a/drivers/misc/mobicore/debug.h b/drivers/misc/mobicore/debug.h
+new file mode 100644
+index 000000000..d29efef4e
+--- /dev/null
++++ b/drivers/misc/mobicore/debug.h
+@@ -0,0 +1,62 @@
++/*
++ * MobiCore driver module.(interface to the secure world SWD)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_DEBUG_H_
++#define _MC_DEBUG_H_
++/* Found in main.c */
++extern struct device *mcd;
++
++#define MCDRV_DBG_ERROR(dev, txt, ...) \
++	dev_err(dev, "MobiCore %s() ### ERROR: " txt "\n", \
++		__func__, \
++		##__VA_ARGS__)
++
++/* dummy function helper macro. */
++#define DUMMY_FUNCTION()	do {} while (0)
++
++#if defined(DEBUG)
++
++/* #define DEBUG_VERBOSE */
++#if defined(DEBUG_VERBOSE)
++#define MCDRV_DBG_VERBOSE	MCDRV_DBG
++#else
++#define MCDRV_DBG_VERBOSE(...)	DUMMY_FUNCTION()
++#endif
++
++#define MCDRV_DBG(dev, txt, ...) \
++	dev_info(dev, "MobiCore %s(): " txt "\n", \
++		 __func__, \
++		 ##__VA_ARGS__)
++
++#define MCDRV_DBG_WARN(dev, txt, ...) \
++	dev_warn(dev, "MobiCore %s() WARNING: " txt "\n", \
++		 __func__, \
++		 ##__VA_ARGS__)
++
++#define MCDRV_ASSERT(cond) \
++	do { \
++		if (unlikely(!(cond))) { \
++			panic("Assertion failed: %s:%d\n", \
++			      __FILE__, __LINE__); \
++		} \
++	} while (0)
++
++#else
++
++#define MCDRV_DBG_VERBOSE(...)	DUMMY_FUNCTION()
++#define MCDRV_DBG(...)		DUMMY_FUNCTION()
++#define MCDRV_DBG_WARN(...)	DUMMY_FUNCTION()
++
++#define MCDRV_ASSERT(...)	DUMMY_FUNCTION()
++
++#endif /* [not] defined(DEBUG) */
++
++#endif /* _MC_DEBUG_H_ */
+diff --git a/drivers/misc/mobicore/fastcall.h b/drivers/misc/mobicore/fastcall.h
+new file mode 100644
+index 000000000..f0ed4d2bb
+--- /dev/null
++++ b/drivers/misc/mobicore/fastcall.h
+@@ -0,0 +1,171 @@
++/*
++ * Header file of MobiCore Driver Kernel Module.
++ *
++ * MobiCore Fast Call interface
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_FASTCALL_H_
++#define _MC_FASTCALL_H_
++
++#include "debug.h"
++
++/* Use the arch_extension sec pseudo op before switching to secure world */
++#if defined(__GNUC__) && \
++	defined(__GNUC_MINOR__) && \
++	defined(__GNUC_PATCHLEVEL__) && \
++	((__GNUC__ * 10000 + __GNUC_MINOR__ * 100 + __GNUC_PATCHLEVEL__)) \
++	>= 40502
++#define MC_ARCH_EXTENSION_SEC
++#endif
++
++/*
++ * MobiCore SMCs
++ */
++#define MC_SMC_N_YIELD		0x3 /* Yield to switch from NWd to SWd. */
++#define MC_SMC_N_SIQ		0x4  /* SIQ to switch from NWd to SWd. */
++
++/*
++ * MobiCore fast calls. See MCI documentation
++ */
++#define MC_FC_INIT		-1
++#define MC_FC_INFO		-2
++#define MC_FC_POWER		-3
++#define MC_FC_DUMP		-4
++#define MC_FC_NWD_TRACE		-31 /* Mem trace setup fastcall */
++
++
++/*
++ * return code for fast calls
++ */
++#define MC_FC_RET_OK				0
++#define MC_FC_RET_ERR_INVALID			1
++#define MC_FC_RET_ERR_ALREADY_INITIALIZED	5
++
++
++/* structure wrappers for specific fastcalls */
++
++/* generic fast call parameters */
++union fc_generic {
++	struct {
++		uint32_t cmd;
++		uint32_t param[3];
++	} as_in;
++	struct {
++		uint32_t resp;
++		uint32_t ret;
++		uint32_t param[2];
++	} as_out;
++};
++
++/* fast call init */
++union mc_fc_init {
++	union fc_generic as_generic;
++	struct {
++		uint32_t cmd;
++		uint32_t base;
++		uint32_t nq_info;
++		uint32_t mcp_info;
++	} as_in;
++	struct {
++		uint32_t resp;
++		uint32_t ret;
++		uint32_t rfu[2];
++	} as_out;
++};
++
++/* fast call info parameters */
++union mc_fc_info {
++	union fc_generic as_generic;
++	struct {
++		uint32_t cmd;
++		uint32_t ext_info_id;
++		uint32_t rfu[2];
++	} as_in;
++	struct {
++		uint32_t resp;
++		uint32_t ret;
++		uint32_t state;
++		uint32_t ext_info;
++	} as_out;
++};
++
++/*
++ * _smc() - fast call to MobiCore
++ *
++ * @data: pointer to fast call data
++ */
++static inline long _smc(void *data)
++{
++	int ret = 0;
++	union fc_generic fc_generic;
++
++	if (data == NULL)
++		return -EPERM;
++
++#ifdef MC_SMC_FASTCALL
++	{
++		ret = smc_fastcall(data, sizeof(fc_generic));
++	}
++#else
++	memcpy(&fc_generic, data, sizeof(union fc_generic));
++	{
++		/* SVC expect values in r0-r3 */
++		register u32 reg0 __asm__("r0") = fc_generic.as_in.cmd;
++		register u32 reg1 __asm__("r1") = fc_generic.as_in.param[0];
++		register u32 reg2 __asm__("r2") = fc_generic.as_in.param[1];
++		register u32 reg3 __asm__("r3") = fc_generic.as_in.param[2];
++
++		__asm__ volatile (
++#ifdef MC_ARCH_EXTENSION_SEC
++			/*
++			 * This pseudo op is supported and required from
++			 * binutils 2.21 on
++			 */
++			".arch_extension sec\n"
++#endif
++			"smc 0\n"
++			: "+r"(reg0), "+r"(reg1), "+r"(reg2), "+r"(reg3)
++		);
++
++		/* set response */
++		fc_generic.as_out.resp     = reg0;
++		fc_generic.as_out.ret      = reg1;
++		fc_generic.as_out.param[0] = reg2;
++		fc_generic.as_out.param[1] = reg3;
++		memcpy(data, &fc_generic, sizeof(union fc_generic));
++	}
++#endif
++	return ret;
++}
++
++/*
++ * convert fast call return code to linux driver module error code
++ */
++static inline int convert_fc_ret(uint32_t sret)
++{
++	int ret = -EFAULT;
++
++	switch (sret) {
++	case MC_FC_RET_OK:
++		ret = 0;
++		break;
++	case MC_FC_RET_ERR_INVALID:
++		ret = -EINVAL;
++		break;
++	case MC_FC_RET_ERR_ALREADY_INITIALIZED:
++		ret = -EBUSY;
++		break;
++	default:
++		break;
++	}
++	return ret;
++}
++
++#endif /* _MC_FASTCALL_H_ */
+diff --git a/drivers/misc/mobicore/logging.c b/drivers/misc/mobicore/logging.c
+new file mode 100644
+index 000000000..bc1039627
+--- /dev/null
++++ b/drivers/misc/mobicore/logging.c
+@@ -0,0 +1,352 @@
++/*
++ * MobiCore Driver Logging Subsystem.
++ *
++ * The logging subsystem provides the interface between the Mobicore trace
++ * buffer and the Linux log
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#include <linux/miscdevice.h>
++#include <linux/moduleparam.h>
++#include <linux/kthread.h>
++#include <linux/slab.h>
++#include <linux/mm.h>
++#include <linux/device.h>
++
++#include "main.h"
++#include "debug.h"
++#include "ops.h"
++#include "logging.h"
++
++/* Default length of the log ring buffer 256KB*/
++#define LOG_BUF_SIZE			(64 * PAGE_SIZE)
++
++/* Max Len of a log line for printing */
++#define LOG_LINE_SIZE			256
++
++static uint32_t log_size = LOG_BUF_SIZE;
++
++module_param(log_size, uint, 0);
++MODULE_PARM_DESC(log_size, "Size of the MobiCore log ringbuffer(256KB def)");
++
++/* Definitions for log version 2 */
++#define LOG_TYPE_MASK			(0x0007)
++#define LOG_TYPE_CHAR			0
++#define LOG_TYPE_INTEGER		1
++/* Field length */
++#define LOG_LENGTH_MASK			(0x00F8)
++#define LOG_LENGTH_SHIFT		3
++/* Extra attributes */
++#define LOG_EOL				(0x0100)
++#define LOG_INTEGER_DECIMAL		(0x0200)
++#define LOG_INTEGER_SIGNED		(0x0400)
++
++struct logmsg_struct {
++	uint16_t ctrl;			/* Type and format of data */
++	uint16_t source;		/* Unique value for each event source */
++	uint32_t log_data;		/* Value, if any */
++};
++
++static bool prev_eol;			/* Previous char was a EOL */
++static uint16_t prev_source;		/* Previous Log source */
++static uint32_t log_pos;		/* MobiCore log previous position */
++static struct mc_trace_buf *log_buf;	/* MobiCore log buffer structure */
++struct task_struct *log_thread;		/* Log Thread task structure */
++static char *log_line;			/* Log Line buffer */
++static uint32_t log_line_len;		/* Log Line buffer current length */
++static int thread_err;
++
++static void log_eol(uint16_t source)
++{
++	if (!strnlen(log_line, LOG_LINE_SIZE))
++		return;
++
++	prev_eol = true;
++	/* MobiCore Userspace */
++	if (prev_source)
++		dev_info(mcd, "%03x|%s\n", prev_source, log_line);
++	/* MobiCore kernel */
++	else
++		dev_info(mcd, "%s\n", log_line);
++
++	log_line_len = 0;
++	log_line[0] = 0;
++}
++
++/*
++ * Collect chars in log_line buffer and output the buffer when it is full.
++ * No locking needed because only "mobicore_log" thread updates this buffer.
++ */
++static void log_char(char ch, uint16_t source)
++{
++	if (ch == '\n' || ch == '\r') {
++		log_eol(source);
++		return;
++	}
++
++	if (log_line_len >= LOG_LINE_SIZE - 1 || source != prev_source)
++		log_eol(source);
++
++	log_line[log_line_len] = ch;
++	log_line[log_line_len + 1] = 0;
++	log_line_len++;
++	prev_eol = false;
++	prev_source = source;
++}
++
++static const uint8_t HEX2ASCII[16] = {
++	'0', '1', '2', '3', '4', '5', '6', '7',
++	'8', '9', 'a', 'b', 'c', 'd', 'e', 'f' };
++
++static void dbg_raw_nro(uint32_t format, uint32_t value, uint16_t source)
++{
++	int digits = 1;
++	uint32_t base = (format & LOG_INTEGER_DECIMAL) ? 10 : 16;
++	int width = (format & LOG_LENGTH_MASK) >> LOG_LENGTH_SHIFT;
++	int negative = 0;
++	uint32_t digit_base = 1;
++
++	if ((format & LOG_INTEGER_SIGNED) != 0 && ((signed int)value) < 0) {
++		negative = 1;
++		value = (uint32_t)(-(signed int)value);
++		width--;
++	}
++
++	/* Find length and divider to get largest digit */
++	while (value / digit_base >= base) {
++		digit_base *= base;
++		digits++;
++	}
++
++	if (width > digits) {
++		char ch = (base == 10) ? ' ' : '0';
++		while (width > digits) {
++			log_char(ch, source);
++			width--;
++		}
++	}
++
++	if (negative)
++		log_char('-', source);
++
++	while (digits-- > 0) {
++		uint32_t d = value / digit_base;
++		log_char(HEX2ASCII[d], source);
++		value = value - d * digit_base;
++		digit_base /= base;
++	}
++}
++
++static void log_msg(struct logmsg_struct *msg)
++{
++	switch (msg->ctrl & LOG_TYPE_MASK) {
++	case LOG_TYPE_CHAR: {
++		uint32_t ch;
++		ch = msg->log_data;
++		while (ch != 0) {
++			log_char(ch & 0xFF, msg->source);
++			ch >>= 8;
++		}
++		break;
++	}
++	case LOG_TYPE_INTEGER: {
++		dbg_raw_nro(msg->ctrl, msg->log_data, msg->source);
++		break;
++	}
++	default:
++		break;
++	}
++	if (msg->ctrl & LOG_EOL)
++		log_eol(msg->source);
++}
++
++static uint32_t process_log(void)
++{
++	char *last_msg = log_buf->buff + log_buf->write_pos;
++	char *buff = log_buf->buff + log_pos;
++
++	while (buff != last_msg) {
++		log_msg((struct logmsg_struct *)buff);
++		buff += sizeof(struct logmsg_struct);
++		/* Wrap around */
++		if ((buff + sizeof(struct logmsg_struct)) >
++		    ((char *)log_buf + log_size))
++			buff = log_buf->buff;
++	}
++	return buff - log_buf->buff;
++}
++
++/* log_worker() - Worker thread processing the log_buf buffer. */
++static int log_worker(void *p)
++{
++	int ret = 0;
++	if (log_buf == NULL) {
++		ret = -EFAULT;
++		goto err_kthread;
++	}
++
++	while (!kthread_should_stop()) {
++		if (log_buf->write_pos == log_pos)
++			schedule_timeout_interruptible(MAX_SCHEDULE_TIMEOUT);
++
++		switch (log_buf->version) {
++		case 2:
++			log_pos = process_log();
++			break;
++		default:
++			MCDRV_DBG_ERROR(mcd, "Unknown Mobicore log data");
++			log_pos = log_buf->write_pos;
++			/*
++			 * Stop the thread as we have no idea what
++			 * happens next
++			 */
++			ret = -EFAULT;
++			goto err_kthread;
++		}
++	}
++
++err_kthread:
++	MCDRV_DBG(mcd, "Logging thread stopped!");
++	thread_err = ret;
++	/*
++	 * Wait until the next kthread_stop() is called, if it was already
++	 * called we just slip through, if there is an error signal it and
++	 * wait to get the signal
++	 */
++	set_current_state(TASK_INTERRUPTIBLE);
++	while (!kthread_should_stop()) {
++		schedule();
++		set_current_state(TASK_INTERRUPTIBLE);
++	}
++	set_current_state(TASK_RUNNING);
++	return ret;
++}
++
++/*
++ * Wake up the log reader thread
++ * This should be called from the places where calls into MobiCore have
++ * generated some logs(eg, yield, SIQ...)
++ */
++void mobicore_log_read(void)
++{
++	if (log_thread == NULL || IS_ERR(log_thread))
++		return;
++
++	/*
++	 * The thread itself is in some error condition so just get
++	 * rid of it
++	 */
++	if (thread_err != 0) {
++		kthread_stop(log_thread);
++		log_thread = NULL;
++		return;
++	}
++
++	wake_up_process(log_thread);
++}
++
++/*
++ * Setup MobiCore kernel log. It assumes it's running on CORE 0!
++ * The fastcall will complain is that is not the case!
++ */
++long mobicore_log_setup(void)
++{
++	unsigned long phys_log_buf;
++	union fc_generic fc_log;
++	struct sched_param param = { .sched_priority = 1 };
++
++	long ret;
++	log_pos = 0;
++	log_buf = NULL;
++	log_thread = NULL;
++	log_line = NULL;
++	log_line_len = 0;
++	prev_eol = false;
++	prev_source = 0;
++	thread_err = 0;
++
++	/* Sanity check for the log size */
++	if (log_size < PAGE_SIZE)
++		return -EFAULT;
++	else
++		log_size = PAGE_ALIGN(log_size);
++
++	log_line = kzalloc(LOG_LINE_SIZE, GFP_KERNEL);
++	if (IS_ERR(log_line)) {
++		MCDRV_DBG_ERROR(mcd, "failed to allocate log line!");
++		return -ENOMEM;
++	}
++
++	log_thread = kthread_create(log_worker, NULL, "mc_log");
++	if (IS_ERR(log_thread)) {
++		MCDRV_DBG_ERROR(mcd, "MobiCore log thread creation failed!");
++		ret = -EFAULT;
++		goto err_free_line;
++	}
++
++	sched_setscheduler(log_thread, SCHED_IDLE, &param);
++	/*
++	 * We are going to map this buffer into virtual address space in SWd.
++	 * To reduce complexity there, we use a contiguous buffer.
++	 */
++	log_buf = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
++					   get_order(log_size));
++	if (!log_buf) {
++		MCDRV_DBG_ERROR(mcd, "Failed to get page for logger!");
++		ret = -ENOMEM;
++		goto err_stop_kthread;
++	}
++	phys_log_buf = virt_to_phys(log_buf);
++
++	memset(&fc_log, 0, sizeof(fc_log));
++	fc_log.as_in.cmd = MC_FC_NWD_TRACE;
++	fc_log.as_in.param[0] = phys_log_buf;
++	fc_log.as_in.param[1] = log_size;
++
++	MCDRV_DBG(mcd, "fc_log virt=%p phys=%p ",
++		  log_buf, (void *)phys_log_buf);
++	mc_fastcall(&fc_log);
++	MCDRV_DBG(mcd, "fc_log out ret=0x%08x", fc_log.as_out.ret);
++
++	/* If the setup failed we must free the memory allocated */
++	if (fc_log.as_out.ret) {
++		MCDRV_DBG_ERROR(mcd, "MobiCore shared traces setup failed!");
++		free_pages((unsigned long)log_buf, get_order(log_size));
++		log_buf = NULL;
++		ret = -EIO;
++		goto err_stop_kthread;
++	}
++
++	/* the log thread sleeps on its own until woken */
++
++	MCDRV_DBG(mcd, "fc_log Logger version %u", log_buf->version);
++	return 0;
++
++err_stop_kthread:
++	kthread_stop(log_thread);
++	log_thread = NULL;
++err_free_line:
++	kfree(log_line);
++	log_line = NULL;
++	return ret;
++}
++
++/*
++ * Free kernel log components.
++ * ATTN: We can't free the log buffer because it's also in use by MobiCore and
++ * even if the module is unloaded MobiCore is still running.
++ */
++void mobicore_log_free(void)
++{
++	if (log_thread && !IS_ERR(log_thread)) {
++		/* We don't really care what the thread returns for exit */
++		kthread_stop(log_thread);
++	}
++
++	kfree(log_line);
++}
+diff --git a/drivers/misc/mobicore/logging.h b/drivers/misc/mobicore/logging.h
+new file mode 100644
+index 000000000..ddb60fb35
+--- /dev/null
++++ b/drivers/misc/mobicore/logging.h
+@@ -0,0 +1,28 @@
++/*
++ * MobiCore driver module.(interface to the secure world SWD)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_LOGGING_H_
++#define _MC_LOGGING_H_
++
++/* MobiCore internal trace buffer structure. */
++struct mc_trace_buf {
++	uint32_t version; /* version of trace buffer */
++	uint32_t length; /* length of allocated buffer(includes header) */
++	uint32_t write_pos; /* last write position */
++	char  buff[1]; /* start of the log buffer */
++};
++
++/* MobiCore internal trace log setup. */
++void mobicore_log_read(void);
++long mobicore_log_setup(void);
++void mobicore_log_free(void);
++
++#endif /* _MC_LOGGING_H_ */
+diff --git a/drivers/misc/mobicore/main.c b/drivers/misc/mobicore/main.c
+new file mode 100644
+index 000000000..b2c53853d
+--- /dev/null
++++ b/drivers/misc/mobicore/main.c
+@@ -0,0 +1,1450 @@
++/*
++ * MobiCore Driver Kernel Module.
++ *
++ * This driver represents the command proxy on the lowest layer, from the
++ * secure world to the non secure world, and vice versa.
++
++ * This driver offers IOCTL commands, for access to the secure world, and has
++ * the interface from the secure world to the normal world.
++ * The access to the driver is possible with a file descriptor,
++ * which has to be created by the fd = open(/dev/mobicore) command or
++ * fd = open(/dev/mobicore-user)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#include <linux/miscdevice.h>
++#include <linux/interrupt.h>
++#include <linux/highmem.h>
++#include <linux/slab.h>
++#include <linux/kthread.h>
++#include <linux/device.h>
++#include <linux/module.h>
++#include <linux/ioctl.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/completion.h>
++#include <linux/fdtable.h>
++#include <linux/cdev.h>
++#include <linux/fdtable.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++#include <net/tcp_states.h>
++#include <net/af_unix.h>
++
++#include "main.h"
++#include "fastcall.h"
++
++#include "arm.h"
++#include "mem.h"
++#include "ops.h"
++#include "pm.h"
++#include "debug.h"
++#include "logging.h"
++
++/* Define a MobiCore device structure for use with dev_debug() etc */
++struct device_driver mcd_debug_name = {
++	.name = "mcdrvkmod"
++};
++
++struct device mcd_debug_subname = {
++	.driver = &mcd_debug_name
++};
++
++struct device *mcd = &mcd_debug_subname;
++
++int mc_ssiq_irq;
++
++static int mc_ssiq_from_dt(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "trustonic,mobicore");
++	int irq;
++
++	if (!np)
++		return -ENODEV;
++	irq = irq_of_parse_and_map(np, 0);
++	of_node_put(np);
++	return irq > 0 ? irq : -EINVAL;
++}
++
++/* We need 2 devices for admin and user interface*/
++#define MC_DEV_MAX 2
++
++/* Need to discover a chrdev region for the driver */
++static dev_t mc_dev_admin, mc_dev_user;
++struct cdev mc_admin_cdev, mc_user_cdev;
++/* Device class for the driver assigned major */
++static struct class *mc_device_class;
++
++#ifndef FMODE_PATH
++ #define FMODE_PATH 0x0
++#endif
++
++static struct sock *__get_socket(struct file *filp)
++{
++	struct sock *u_sock = NULL;
++	struct inode *inode = filp->f_path.dentry->d_inode;
++
++	/*
++	 *	Socket ?
++	 */
++	if (S_ISSOCK(inode->i_mode) && !(filp->f_mode & FMODE_PATH)) {
++		struct socket *sock = SOCKET_I(inode);
++		struct sock *s = sock->sk;
++
++		/*
++		 *	PF_UNIX ?
++		 */
++		if (s && sock->ops && sock->ops->family == PF_UNIX)
++			u_sock = s;
++	}
++	return u_sock;
++}
++
++
++/* MobiCore interrupt context data */
++struct mc_context ctx;
++
++/* Get process context from file pointer */
++static struct mc_instance *get_instance(struct file *file)
++{
++	return (struct mc_instance *)(file->private_data);
++}
++
++/* Get a unique ID */
++unsigned int get_unique_id(void)
++{
++	return (unsigned int)atomic_inc_return(&ctx.unique_counter);
++}
++
++/* Clears the reserved bit of each page and frees the pages */
++static inline void free_continguous_pages(void *addr, unsigned int order)
++{
++	int i;
++	struct page *page = virt_to_page(addr);
++	for (i = 0; i < (1<<order); i++) {
++		MCDRV_DBG_VERBOSE(mcd, "free page at 0x%p", page);
++		ClearPageReserved(page);
++		page++;
++	}
++
++	MCDRV_DBG_VERBOSE(mcd, "freeing addr:%p, order:%x", addr, order);
++	free_pages((unsigned long)addr, order);
++}
++
++/* Frees the memory associated with a buffer */
++static int free_buffer(struct mc_buffer *buffer, bool unlock)
++{
++	if (buffer->handle == 0)
++		return -EINVAL;
++
++	if (buffer->addr == 0)
++		return -EINVAL;
++
++	MCDRV_DBG_VERBOSE(mcd,
++			  "handle=%u phys_addr=0x%p, virt_addr=0x%p len=%u",
++		  buffer->handle, buffer->phys, buffer->addr, buffer->len);
++
++	if (!atomic_dec_and_test(&buffer->usage)) {
++		MCDRV_DBG_VERBOSE(mcd, "Could not free %u", buffer->handle);
++		return 0;
++	}
++
++	list_del(&buffer->list);
++
++	free_continguous_pages(buffer->addr, buffer->order);
++	kfree(buffer);
++	return 0;
++}
++
++static uint32_t mc_find_cont_wsm_addr(struct mc_instance *instance, void *uaddr,
++	uint32_t *addr, uint32_t len)
++{
++	int ret = 0;
++	struct mc_buffer *buffer;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&instance->lock);
++
++	mutex_lock(&ctx.bufs_lock);
++
++	/* search for the given handle in the buffers list */
++	list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++		if (buffer->uaddr == uaddr && buffer->len == len) {
++			*addr = (uint32_t)buffer->addr;
++			goto found;
++		}
++	}
++
++	/* Coundn't find the buffer */
++	ret = -EINVAL;
++
++found:
++	mutex_unlock(&ctx.bufs_lock);
++	mutex_unlock(&instance->lock);
++
++	return ret;
++}
++
++bool mc_check_owner_fd(struct mc_instance *instance, int32_t fd)
++{
++#ifndef __ARM_VE_A9X4_STD__
++	struct file *fp;
++	struct sock *s;
++	struct files_struct *files;
++	struct task_struct *peer = NULL;
++	bool ret = false;
++
++	MCDRV_DBG(mcd, "Finding wsm for fd = %d", fd);
++	if (!instance)
++		return false;
++
++	if (is_daemon(instance))
++		return true;
++
++	rcu_read_lock();
++	fp = files_lookup_fd_raw(current->files, fd);
++	rcu_read_unlock();
++	s = __get_socket(fp);
++	if (s) {
++		peer = get_pid_task(s->sk_peer_pid, PIDTYPE_PID);
++		MCDRV_DBG(mcd, "Found pid for fd %d", peer->pid);
++	}
++	if (peer) {
++		task_lock(peer);
++		files = peer->files;
++		if (!files)
++			goto out;
++		for (fd = 0; fd < files_fdtable(files)->max_fds; fd++) {
++			fp = files_lookup_fd_raw(files, fd);
++			if (!fp)
++				continue;
++			if (fp->private_data == instance) {
++				MCDRV_DBG(mcd, "Found owner!");
++				ret = true;
++				goto out;
++			}
++
++		}
++	} else {
++		MCDRV_DBG(mcd, "Owner not found!");
++		return false;
++	}
++out:
++	if (peer)
++		task_unlock(peer);
++	if (!ret)
++		MCDRV_DBG(mcd, "Owner not found!");
++	return ret;
++#else
++	return true;
++#endif
++}
++static uint32_t mc_find_cont_wsm(struct mc_instance *instance, uint32_t handle,
++	int32_t fd, uint32_t *phys, uint32_t *len)
++{
++	int ret = 0;
++	struct mc_buffer *buffer;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	mutex_lock(&instance->lock);
++
++	mutex_lock(&ctx.bufs_lock);
++
++	/* search for the given handle in the buffers list */
++	list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++		if (buffer->handle == handle) {
++			if (mc_check_owner_fd(buffer->instance, fd)) {
++				*phys = (uint32_t)buffer->phys;
++				*len = buffer->len;
++				goto found;
++			} else {
++				break;
++			}
++		}
++	}
++
++	/* Couldn't find the buffer */
++	ret = -EINVAL;
++
++found:
++	mutex_unlock(&ctx.bufs_lock);
++	mutex_unlock(&instance->lock);
++
++	return ret;
++}
++
++/*
++ * __free_buffer - Free a WSM buffer allocated with mobicore_allocate_wsm
++ *
++ * @instance
++ * @handle		handle of the buffer
++ *
++ * Returns 0 if no error
++ *
++ */
++static int __free_buffer(struct mc_instance *instance, uint32_t handle,
++		bool unlock)
++{
++	int ret = 0;
++	struct mc_buffer *buffer;
++	void *uaddr = NULL;
++	size_t len = 0;
++#ifndef MC_VM_UNMAP
++	struct mm_struct *mm = current->mm;
++#endif
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&ctx.bufs_lock);
++	/* search for the given handle in the buffers list */
++	list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++		if (buffer->handle == handle) {
++			uaddr = buffer->uaddr;
++			len = buffer->len;
++			goto found_buffer;
++		}
++	}
++	ret = -EINVAL;
++	goto err;
++found_buffer:
++	if (!is_daemon(instance) && buffer->instance != instance) {
++		ret = -EPERM;
++		goto err;
++	}
++	mutex_unlock(&ctx.bufs_lock);
++	/*
++	 * Only unmap if the request is comming from the user space and
++	 * it hasn't already been unmapped
++	 */
++	if (unlock == false && uaddr != NULL) {
++#ifndef MC_VM_UNMAP
++		/* do_munmap must be done with mm->mmap_sem taken */
++		ret = vm_munmap((long unsigned int)uaddr, len);
++
++#else
++		ret = vm_munmap((long unsigned int)uaddr, len);
++#endif
++		if (ret < 0) {
++			/*
++			 * Something is not right if we end up here, better not
++			 * clean the buffer so we just leak memory instead of
++			 * creating security issues
++			 */
++			MCDRV_DBG_ERROR(mcd, "Memory can't be unmapped");
++			return -EINVAL;
++		}
++	}
++
++	mutex_lock(&ctx.bufs_lock);
++	/* search for the given handle in the buffers list */
++	list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++		if (buffer->handle == handle)
++			goto del_buffer;
++	}
++	ret = -EINVAL;
++	goto err;
++
++del_buffer:
++	if (is_daemon(instance) || buffer->instance == instance)
++		ret = free_buffer(buffer, unlock);
++	else
++		ret = -EPERM;
++err:
++	mutex_unlock(&ctx.bufs_lock);
++	return ret;
++}
++
++int mc_free_buffer(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&instance->lock);
++
++	ret = __free_buffer(instance, handle, false);
++	mutex_unlock(&instance->lock);
++	return ret;
++}
++
++
++int mc_get_buffer(struct mc_instance *instance,
++	struct mc_buffer **buffer, unsigned long len)
++{
++	struct mc_buffer *cbuffer = NULL;
++	void *addr = 0;
++	void *phys = 0;
++	unsigned int order;
++	unsigned long allocated_size;
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (len == 0) {
++		MCDRV_DBG_WARN(mcd, "cannot allocate size 0");
++		return -ENOMEM;
++	}
++
++	order = get_order(len);
++	if (order > MAX_PAGE_ORDER) {
++		MCDRV_DBG_WARN(mcd, "Buffer size too large");
++		return -ENOMEM;
++	}
++	allocated_size = (1 << order) * PAGE_SIZE;
++
++	if (mutex_lock_interruptible(&instance->lock))
++		return -ERESTARTSYS;
++
++	/* allocate a new buffer. */
++	cbuffer = kzalloc(sizeof(struct mc_buffer), GFP_KERNEL);
++
++	if (cbuffer == NULL) {
++		MCDRV_DBG_WARN(mcd,
++			       "MMAP_WSM request: could not allocate buffer");
++		ret = -ENOMEM;
++		goto unlock_instance;
++	}
++	mutex_lock(&ctx.bufs_lock);
++
++	MCDRV_DBG_VERBOSE(mcd, "size %ld -> order %d --> %ld (2^n pages)",
++			  len, order, allocated_size);
++
++	addr = (void *)__get_free_pages(GFP_USER | __GFP_ZERO, order);
++
++	if (addr == NULL) {
++		MCDRV_DBG_WARN(mcd, "get_free_pages failed");
++		ret = -ENOMEM;
++		goto err;
++	}
++	phys = (void *)virt_to_phys(addr);
++	cbuffer->handle = get_unique_id();
++	cbuffer->phys = phys;
++	cbuffer->addr = addr;
++	cbuffer->order = order;
++	cbuffer->len = len;
++	cbuffer->instance = instance;
++	cbuffer->uaddr = 0;
++	/* Refcount +1 because the TLC is requesting it */
++	atomic_set(&cbuffer->usage, 1);
++
++	INIT_LIST_HEAD(&cbuffer->list);
++	list_add(&cbuffer->list, &ctx.cont_bufs);
++
++	MCDRV_DBG_VERBOSE(mcd,
++			  "allocated phys=0x%p - 0x%p, size=%ld, kvirt=0x%p"
++			  ", h=%d",
++			  phys, (void *)((unsigned int)phys+allocated_size),
++			  allocated_size, addr, cbuffer->handle);
++	*buffer = cbuffer;
++	goto unlock;
++
++err:
++	kfree(cbuffer);
++unlock:
++	mutex_unlock(&ctx.bufs_lock);
++unlock_instance:
++	mutex_unlock(&instance->lock);
++	return ret;
++}
++
++/*
++ * __lock_buffer() - Locks a contiguous buffer - +1 refcount.
++ * Assumes the instance lock is already taken!
++ */
++static int __lock_buffer(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++	struct mc_buffer *buffer;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	mutex_lock(&ctx.bufs_lock);
++	/* search for the given handle in the buffers list */
++	list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++		if (buffer->handle == handle) {
++			atomic_inc(&buffer->usage);
++			goto unlock;
++		}
++	}
++	ret = -EINVAL;
++
++unlock:
++	mutex_unlock(&ctx.bufs_lock);
++	return ret;
++}
++
++void *get_mci_base_phys(unsigned int len)
++{
++	if (ctx.mci_base.phys) {
++		return ctx.mci_base.phys;
++	} else {
++		unsigned int order = get_order(len);
++		ctx.mcp = NULL;
++		ctx.mci_base.order = order;
++		ctx.mci_base.addr =
++			(void *)__get_free_pages(GFP_USER | __GFP_ZERO, order);
++		ctx.mci_base.len = (1 << order) * PAGE_SIZE;
++		if (ctx.mci_base.addr == NULL) {
++			MCDRV_DBG_WARN(mcd, "get_free_pages failed");
++			memset(&ctx.mci_base, 0, sizeof(ctx.mci_base));
++			return NULL;
++		}
++		ctx.mci_base.phys = (void *)virt_to_phys(ctx.mci_base.addr);
++		return ctx.mci_base.phys;
++	}
++}
++
++/*
++ * Create a l2 table from a virtual memory buffer which can be vmalloc
++ * or user space virtual memory
++ */
++int mc_register_wsm_l2(struct mc_instance *instance,
++	uint32_t buffer, uint32_t len,
++	uint32_t *handle, uint32_t *phys)
++{
++	int ret = 0;
++	struct mc_l2_table *table = NULL;
++	struct task_struct *task = current;
++	uint32_t kbuff = 0x0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (len == 0) {
++		MCDRV_DBG_ERROR(mcd, "len=0 is not supported!");
++		return -EINVAL;
++	}
++
++	MCDRV_DBG_VERBOSE(mcd, "buffer: %p, len=%08x", (void *)buffer, len);
++
++	if (!mc_find_cont_wsm_addr(instance, (void *)buffer, &kbuff, len))
++		table = mc_alloc_l2_table(instance, NULL, (void *)kbuff, len);
++	else
++		table = mc_alloc_l2_table(instance, task, (void *)buffer, len);
++
++	if (IS_ERR(table)) {
++		MCDRV_DBG_ERROR(mcd, "new_used_l2_table() failed");
++		return -EINVAL;
++	}
++
++	/* set response */
++	*handle = table->handle;
++	/* WARNING: daemon shouldn't know this either, but live with it */
++	if (is_daemon(instance))
++		*phys = (uint32_t)table->phys;
++	else
++		*phys = 0;
++
++	MCDRV_DBG_VERBOSE(mcd, "handle: %d, phys=%p",
++			  *handle, (void *)*phys);
++
++	MCDRV_DBG_VERBOSE(mcd, "exit with %d/0x%08X", ret, ret);
++
++	return ret;
++}
++
++int mc_unregister_wsm_l2(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	/* free table (if no further locks exist) */
++	mc_free_l2_table(instance, handle);
++
++	return ret;
++}
++/* Lock the object from handle, it could be a WSM l2 table or a cont buffer! */
++static int mc_lock_handle(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	mutex_lock(&instance->lock);
++	ret = mc_lock_l2_table(instance, handle);
++
++	/* Handle was not a l2 table but a cont buffer */
++	if (ret == -EINVAL) {
++		/* Call the non locking variant! */
++		ret = __lock_buffer(instance, handle);
++	}
++
++	mutex_unlock(&instance->lock);
++
++	return ret;
++}
++
++static int mc_unlock_handle(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	mutex_lock(&instance->lock);
++	ret = mc_free_l2_table(instance, handle);
++
++	/* Not a l2 table, then it must be a buffer */
++	if (ret == -EINVAL) {
++		/* Call the non locking variant! */
++		ret = __free_buffer(instance, handle, true);
++	}
++	mutex_unlock(&instance->lock);
++
++	return ret;
++}
++
++static uint32_t mc_find_wsm_l2(struct mc_instance *instance,
++	uint32_t handle, int32_t fd)
++{
++	uint32_t ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return 0;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return 0;
++	}
++
++	ret = mc_find_l2_table(handle, fd);
++
++	return ret;
++}
++
++static int mc_clean_wsm_l2(struct mc_instance *instance)
++{
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	mc_clean_l2_tables();
++
++	return 0;
++}
++
++static int mc_fd_mmap(struct file *file, struct vm_area_struct *vmarea)
++{
++	struct mc_instance *instance = get_instance(file);
++	unsigned long len = vmarea->vm_end - vmarea->vm_start;
++	void *paddr = (void *)(vmarea->vm_pgoff << PAGE_SHIFT);
++	unsigned int pfn;
++	struct mc_buffer *buffer = 0;
++	int ret = 0;
++
++	MCDRV_DBG_VERBOSE(mcd, "enter (vma start=0x%p, size=%ld, mci=%p)",
++			  (void *)vmarea->vm_start, len, ctx.mci_base.phys);
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (len == 0) {
++		MCDRV_DBG_ERROR(mcd, "cannot allocate size 0");
++		return -ENOMEM;
++	}
++	if (paddr) {
++		mutex_lock(&ctx.bufs_lock);
++
++		/* search for the buffer list. */
++		list_for_each_entry(buffer, &ctx.cont_bufs, list) {
++			/* Only allow mapping if the client owns it! */
++			if (buffer->phys == paddr &&
++			    buffer->instance == instance) {
++				/* We shouldn't do remap with larger size */
++				if (buffer->len > len)
++					break;
++				/* We can't allow mapping the buffer twice */
++				if (!buffer->uaddr)
++					goto found;
++				else
++					break;
++			}
++		}
++		/* Nothing found return */
++		mutex_unlock(&ctx.bufs_lock);
++		return -EINVAL;
++
++found:
++		buffer->uaddr = (void *)vmarea->vm_start;
++		vm_flags_set(vmarea, VM_IO);
++		/*
++		 * Convert kernel address to user address. Kernel address begins
++		 * at PAGE_OFFSET, user address range is below PAGE_OFFSET.
++		 * Remapping the area is always done, so multiple mappings
++		 * of one region are possible. Now remap kernel address
++		 * space into user space
++		 */
++		pfn = (unsigned int)paddr >> PAGE_SHIFT;
++		ret = (int)remap_pfn_range(vmarea, vmarea->vm_start, pfn,
++			buffer->len, vmarea->vm_page_prot);
++		/*
++		 * If the remap failed then don't mark this buffer as marked
++		 * since the unmaping will also fail
++		 */
++		if (ret)
++			buffer->uaddr = NULL;
++		mutex_unlock(&ctx.bufs_lock);
++	} else {
++		if (!is_daemon(instance))
++			return -EPERM;
++
++		paddr = get_mci_base_phys(len);
++		if (!paddr)
++			return -EFAULT;
++		if (len != ctx.mci_base.len)
++			return -EINVAL;
++		vm_flags_set(vmarea, VM_IO);
++		/*
++		 * Convert kernel address to user address. Kernel address begins
++		 * at PAGE_OFFSET, user address range is below PAGE_OFFSET.
++		 * Remapping the area is always done, so multiple mappings
++		 * of one region are possible. Now remap kernel address
++		 * space into user space
++		 */
++		pfn = (unsigned int)paddr >> PAGE_SHIFT;
++		ret = (int)remap_pfn_range(vmarea, vmarea->vm_start, pfn, len,
++			vmarea->vm_page_prot);
++	}
++
++	MCDRV_DBG_VERBOSE(mcd, "exit with %d/0x%08X", ret, ret);
++
++	return ret;
++}
++
++static inline int ioctl_check_pointer(unsigned int cmd, int __user *uarg)
++{
++	int err = 0;
++	if (_IOC_DIR(cmd) & _IOC_READ)
++		err = !access_ok(uarg, _IOC_SIZE(cmd));
++	else if (_IOC_DIR(cmd) & _IOC_WRITE)
++		err = !access_ok(uarg, _IOC_SIZE(cmd));
++	if (err)
++		return -EFAULT;
++
++	return 0;
++}
++
++/*
++ * mc_fd_user_ioctl() - Will be called from user space as ioctl(..)
++ * @file	pointer to file
++ * @cmd		command
++ * @arg		arguments
++ *
++ * Returns 0 for OK and an errno in case of error
++ */
++static long mc_fd_user_ioctl(struct file *file, unsigned int cmd,
++	unsigned long arg)
++{
++	struct mc_instance *instance = get_instance(file);
++	int __user *uarg = (int __user *)arg;
++	int ret = -EINVAL;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (ioctl_check_pointer(cmd, uarg))
++		return -EFAULT;
++
++	switch (cmd) {
++	case MC_IO_FREE:
++		ret = mc_free_buffer(instance, (uint32_t)arg);
++		break;
++
++	case MC_IO_REG_WSM:{
++		struct mc_ioctl_reg_wsm reg;
++		if (copy_from_user(&reg, uarg, sizeof(reg)))
++			return -EFAULT;
++
++		ret = mc_register_wsm_l2(instance, reg.buffer,
++			reg.len, &reg.handle, &reg.table_phys);
++		if (!ret) {
++			if (copy_to_user(uarg, &reg, sizeof(reg))) {
++				ret = -EFAULT;
++				mc_unregister_wsm_l2(instance, reg.handle);
++			}
++		}
++		break;
++	}
++	case MC_IO_UNREG_WSM:
++		ret = mc_unregister_wsm_l2(instance, (uint32_t)arg);
++		break;
++
++	case MC_IO_VERSION:
++		ret = put_user(mc_get_version(), uarg);
++		if (ret)
++			MCDRV_DBG_ERROR(mcd,
++					"IOCTL_GET_VERSION failed to put data");
++		break;
++
++	case MC_IO_MAP_WSM:{
++		struct mc_ioctl_map map;
++		struct mc_buffer *buffer = 0;
++		if (copy_from_user(&map, uarg, sizeof(map)))
++			return -EFAULT;
++
++		/* Setup the WSM buffer structure! */
++		if (mc_get_buffer(instance, &buffer, map.len))
++			return -EFAULT;
++
++		map.handle = buffer->handle;
++		map.phys_addr = (unsigned long)buffer->phys;
++		map.reused = 0;
++		if (copy_to_user(uarg, &map, sizeof(map)))
++			ret = -EFAULT;
++		else
++			ret = 0;
++		break;
++	}
++	default:
++		MCDRV_DBG_ERROR(mcd, "unsupported cmd=%d", cmd);
++		ret = -ENOIOCTLCMD;
++		break;
++
++	} /* end switch(cmd) */
++
++#ifdef MC_MEM_TRACES
++	mobicore_log_read();
++#endif
++
++	return (int)ret;
++}
++
++static long mc_fd_admin_ioctl(struct file *file, unsigned int cmd,
++	unsigned long arg)
++{
++	struct mc_instance *instance = get_instance(file);
++	int __user *uarg = (int __user *)arg;
++	int ret = -EINVAL;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	if (ioctl_check_pointer(cmd, uarg))
++		return -EFAULT;
++
++	switch (cmd) {
++	case MC_IO_INIT: {
++		struct mc_ioctl_init init;
++		ctx.mcp = NULL;
++		if (!ctx.mci_base.phys) {
++			MCDRV_DBG_ERROR(mcd,
++					"Cannot init MobiCore without MCI!");
++			return -EINVAL;
++		}
++		if (copy_from_user(&init, uarg, sizeof(init)))
++			return -EFAULT;
++
++		ctx.mcp = ctx.mci_base.addr + init.mcp_offset;
++		ret = mc_init((uint32_t)ctx.mci_base.phys, init.nq_offset,
++			init.nq_length, init.mcp_offset, init.mcp_length);
++		break;
++	}
++	case MC_IO_INFO: {
++		struct mc_ioctl_info info;
++		if (copy_from_user(&info, uarg, sizeof(info)))
++			return -EFAULT;
++
++		ret = mc_info(info.ext_info_id, &info.state,
++			&info.ext_info);
++
++		if (!ret) {
++			if (copy_to_user(uarg, &info, sizeof(info)))
++				ret = -EFAULT;
++		}
++		break;
++	}
++	case MC_IO_YIELD:
++		ret = mc_yield();
++		break;
++
++	case MC_IO_NSIQ:
++		ret = mc_nsiq();
++		break;
++
++	case MC_IO_LOCK_WSM: {
++		ret = mc_lock_handle(instance, (uint32_t)arg);
++		break;
++	}
++	case MC_IO_UNLOCK_WSM:
++		ret = mc_unlock_handle(instance, (uint32_t)arg);
++		break;
++	case MC_IO_CLEAN_WSM:
++		ret = mc_clean_wsm_l2(instance);
++		break;
++	case MC_IO_RESOLVE_WSM: {
++		uint32_t phys;
++		struct mc_ioctl_resolv_wsm wsm;
++		if (copy_from_user(&wsm, uarg, sizeof(wsm)))
++			return -EFAULT;
++		phys = mc_find_wsm_l2(instance, wsm.handle, wsm.fd);
++		if (!phys)
++			return -EINVAL;
++
++		wsm.phys = phys;
++		if (copy_to_user(uarg, &wsm, sizeof(wsm)))
++			return -EFAULT;
++		ret = 0;
++		break;
++	}
++	case MC_IO_RESOLVE_CONT_WSM: {
++		struct mc_ioctl_resolv_cont_wsm cont_wsm;
++		uint32_t phys = 0, len = 0;
++		if (copy_from_user(&cont_wsm, uarg, sizeof(cont_wsm)))
++			return -EFAULT;
++		ret = mc_find_cont_wsm(instance, cont_wsm.handle, cont_wsm.fd,
++					&phys, &len);
++		if (!ret) {
++			cont_wsm.phys = phys;
++			cont_wsm.length = len;
++			if (copy_to_user(uarg, &cont_wsm, sizeof(cont_wsm)))
++				ret = -EFAULT;
++		}
++		break;
++	}
++	case MC_IO_MAP_MCI:{
++		struct mc_ioctl_map map;
++		if (copy_from_user(&map, uarg, sizeof(map)))
++			return -EFAULT;
++
++		map.reused = (ctx.mci_base.phys != 0);
++		map.phys_addr = (unsigned long)get_mci_base_phys(map.len);
++		if (!map.phys_addr) {
++			MCDRV_DBG_ERROR(mcd, "Failed to setup MCI buffer!");
++			return -EFAULT;
++		}
++
++		if (copy_to_user(uarg, &map, sizeof(map)))
++			ret = -EFAULT;
++		ret = 0;
++		break;
++	}
++	case MC_IO_MAP_PWSM:{
++		break;
++	}
++
++	case MC_IO_LOG_SETUP: {
++#ifdef MC_MEM_TRACES
++		ret = mobicore_log_setup();
++#endif
++		break;
++	}
++
++	/* The rest is handled commonly by user IOCTL */
++	default:
++		ret = mc_fd_user_ioctl(file, cmd, arg);
++	} /* end switch(cmd) */
++
++#ifdef MC_MEM_TRACES
++	mobicore_log_read();
++#endif
++
++	return (int)ret;
++}
++
++/*
++ * mc_fd_read() - This will be called from user space as read(...)
++ * @file:	file pointer
++ * @buffer:	buffer where to copy to(userspace)
++ * @buffer_len:	number of requested data
++ * @pos:	not used
++ *
++ * The read function is blocking until a interrupt occurs. In that case the
++ * event counter is copied into user space and the function is finished.
++ *
++ * If OK this function returns the number of copied data otherwise it returns
++ * errno
++ */
++static ssize_t mc_fd_read(struct file *file, char *buffer, size_t buffer_len,
++			  loff_t *pos)
++{
++	int ret = 0, ssiq_counter;
++	struct mc_instance *instance = get_instance(file);
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	/* avoid debug output on non-error, because this is call quite often */
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	/* only the MobiCore Daemon is allowed to call this function */
++	if (WARN_ON(!is_daemon(instance))) {
++		MCDRV_DBG_ERROR(mcd, "caller not MobiCore Daemon");
++		return -EPERM;
++	}
++
++	if (buffer_len < sizeof(unsigned int)) {
++		MCDRV_DBG_ERROR(mcd, "invalid length");
++		return -EINVAL;
++	}
++
++	for (;;) {
++		if (wait_for_completion_interruptible(&ctx.isr_comp)) {
++			MCDRV_DBG_VERBOSE(mcd, "read interrupted");
++			return -ERESTARTSYS;
++		}
++
++		ssiq_counter = atomic_read(&ctx.isr_counter);
++		MCDRV_DBG_VERBOSE(mcd, "ssiq_counter=%i, ctx.counter=%i",
++				  ssiq_counter, ctx.evt_counter);
++
++		if (ssiq_counter != ctx.evt_counter) {
++			/* read data and exit loop without error */
++			ctx.evt_counter = ssiq_counter;
++			ret = 0;
++			break;
++		}
++
++		/* end loop if non-blocking */
++		if (file->f_flags & O_NONBLOCK) {
++			MCDRV_DBG_ERROR(mcd, "non-blocking read");
++			return -EAGAIN;
++		}
++
++		if (signal_pending(current)) {
++			MCDRV_DBG_VERBOSE(mcd, "received signal.");
++			return -ERESTARTSYS;
++		}
++	}
++
++	/* read data and exit loop */
++	ret = copy_to_user(buffer, &ctx.evt_counter, sizeof(unsigned int));
++
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "copy_to_user failed");
++		return -EFAULT;
++	}
++
++	ret = sizeof(unsigned int);
++
++	return (ssize_t)ret;
++}
++
++/*
++ * Initialize a new mobicore API instance object
++ *
++ * @return Instance or NULL if no allocation was possible.
++ */
++struct mc_instance *mc_alloc_instance(void)
++{
++	struct mc_instance *instance;
++
++	instance = kzalloc(sizeof(*instance), GFP_KERNEL);
++	if (instance == NULL)
++		return NULL;
++
++	/* get a unique ID for this instance (PIDs are not unique) */
++	instance->handle = get_unique_id();
++
++	mutex_init(&instance->lock);
++
++	return instance;
++}
++
++/*
++ * Release a mobicore instance object and all objects related to it
++ * @instance:	instance
++ * Returns 0 if Ok or -E ERROR
++ */
++int mc_release_instance(struct mc_instance *instance)
++{
++	struct mc_buffer *buffer, *tmp;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&instance->lock);
++	mc_clear_l2_tables(instance);
++
++	mutex_lock(&ctx.bufs_lock);
++	/* release all mapped data */
++
++	/* Check if some buffers are orphaned. */
++	list_for_each_entry_safe(buffer, tmp, &ctx.cont_bufs, list) {
++		/* It's safe here to only call free_buffer() without unmapping
++		 * because mmap() takes a refcount to the file's fd so only
++		 * time we end up here is when everything has been unmaped or
++		 * the process called exit() */
++		if (buffer->instance == instance) {
++			buffer->instance = NULL;
++			free_buffer(buffer, false);
++		}
++	}
++	mutex_unlock(&ctx.bufs_lock);
++
++	mutex_unlock(&instance->lock);
++
++	/* release instance context */
++	kfree(instance);
++
++	return 0;
++}
++
++/*
++ * mc_fd_user_open() - Will be called from user space as fd = open(...)
++ * A set of internal instance data are created and initialized.
++ *
++ * @inode
++ * @file
++ * Returns 0 if OK or -ENOMEM if no allocation was possible.
++ */
++static int mc_fd_user_open(struct inode *inode, struct file *file)
++{
++	struct mc_instance *instance;
++
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	instance = mc_alloc_instance();
++	if (instance == NULL)
++		return -ENOMEM;
++
++	/* store instance data reference */
++	file->private_data = instance;
++
++	return 0;
++}
++
++static int mc_fd_admin_open(struct inode *inode, struct file *file)
++{
++	struct mc_instance *instance;
++
++	/*
++	 * The daemon is already set so we can't allow anybody else to open
++	 * the admin interface.
++	 */
++	if (ctx.daemon_inst) {
++		MCDRV_DBG_ERROR(mcd, "Daemon is already connected");
++		return -EPERM;
++	}
++	/* Setup the usual variables */
++	if (mc_fd_user_open(inode, file))
++		return -ENOMEM;
++	instance = get_instance(file);
++
++	MCDRV_DBG(mcd, "accept this as MobiCore Daemon");
++
++	ctx.daemon_inst = instance;
++	ctx.daemon = current;
++	instance->admin = true;
++	init_completion(&ctx.isr_comp);
++	/* init ssiq event counter */
++	ctx.evt_counter = atomic_read(&(ctx.isr_counter));
++
++	return 0;
++}
++
++/*
++ * mc_fd_release() - This function will be called from user space as close(...)
++ * The instance data are freed and the associated memory pages are unreserved.
++ *
++ * @inode
++ * @file
++ *
++ * Returns 0
++ */
++static int mc_fd_release(struct inode *inode, struct file *file)
++{
++	int ret = 0;
++	struct mc_instance *instance = get_instance(file);
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	/* check if daemon closes us. */
++	if (is_daemon(instance)) {
++		MCDRV_DBG_WARN(mcd, "MobiCore Daemon died");
++		ctx.daemon_inst = NULL;
++		ctx.daemon = NULL;
++	}
++
++	ret = mc_release_instance(instance);
++
++	/*
++	 * ret is quite irrelevant here as most apps don't care about the
++	 * return value from close() and it's quite difficult to recover
++	 */
++	MCDRV_DBG_VERBOSE(mcd, "exit with %d/0x%08X", ret, ret);
++
++	return (int)ret;
++}
++
++/*
++ * This function represents the interrupt function of the mcDrvModule.
++ * It signals by incrementing of an event counter and the start of the read
++ * waiting queue, the read function a interrupt has occurred.
++ */
++static irqreturn_t mc_ssiq_isr(int intr, void *context)
++{
++	/* increment interrupt event counter */
++	atomic_inc(&(ctx.isr_counter));
++
++	/* signal the daemon */
++	complete(&ctx.isr_comp);
++
++	return IRQ_HANDLED;
++}
++
++/* function table structure of this device driver. */
++static const struct file_operations mc_admin_fops = {
++	.owner		= THIS_MODULE,
++	.open		= mc_fd_admin_open,
++	.release	= mc_fd_release,
++	.unlocked_ioctl	= mc_fd_admin_ioctl,
++	.mmap		= mc_fd_mmap,
++	.read		= mc_fd_read,
++};
++
++/* function table structure of this device driver. */
++static const struct file_operations mc_user_fops = {
++	.owner		= THIS_MODULE,
++	.open		= mc_fd_user_open,
++	.release	= mc_fd_release,
++	.unlocked_ioctl	= mc_fd_user_ioctl,
++	.mmap		= mc_fd_mmap,
++};
++
++static int create_devices(void)
++{
++	int ret = 0;
++
++	cdev_init(&mc_admin_cdev, &mc_admin_fops);
++	cdev_init(&mc_user_cdev, &mc_user_fops);
++
++	mc_device_class = class_create("mobicore");
++	if (IS_ERR(mc_device_class)) {
++		MCDRV_DBG_ERROR(mcd, "failed to create device class");
++		ret = PTR_ERR(mc_device_class);
++		goto out;
++	}
++
++	ret = alloc_chrdev_region(&mc_dev_admin, 0, MC_DEV_MAX, "mobicore");
++	if (ret < 0) {
++		MCDRV_DBG_ERROR(mcd, "failed to allocate char dev region");
++		goto error;
++	}
++	mc_dev_user = MKDEV(MAJOR(mc_dev_admin), 1);
++
++	MCDRV_DBG_VERBOSE(mcd, "%s: dev %d", "mobicore", MAJOR(mc_dev_admin));
++
++	/* First the ADMIN node */
++	ret = cdev_add(&mc_admin_cdev,  mc_dev_admin, 1);
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "admin device register failed");
++		goto error;
++	}
++	mc_admin_cdev.owner = THIS_MODULE;
++	device_create(mc_device_class, NULL, mc_dev_admin, NULL,
++		      MC_ADMIN_DEVNODE);
++
++	/* Then the user node */
++
++	ret = cdev_add(&mc_user_cdev, mc_dev_user, 1);
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "user device register failed");
++		goto error_unregister;
++	}
++	mc_user_cdev.owner = THIS_MODULE;
++	device_create(mc_device_class, NULL, mc_dev_user, NULL,
++		      MC_USER_DEVNODE);
++
++	goto out;
++error_unregister:
++	device_destroy(mc_device_class, mc_dev_admin);
++	device_destroy(mc_device_class, mc_dev_user);
++
++	cdev_del(&mc_admin_cdev);
++	cdev_del(&mc_user_cdev);
++	unregister_chrdev_region(mc_dev_admin, MC_DEV_MAX);
++error:
++	class_destroy(mc_device_class);
++out:
++	return ret;
++}
++
++/*
++ * This function is called the kernel during startup or by a insmod command.
++ * This device is installed and registered as cdev, then interrupt and
++ * queue handling is set up
++ */
++static int __init mobicore_init(void)
++{
++	int ret = 0;
++	dev_set_name(mcd, "mcd");
++
++	dev_info(mcd, "MobiCore Driver\n");
++	dev_info(mcd, "MobiCore mcDrvModuleApi version is %i.%i\n",
++		 MCDRVMODULEAPI_VERSION_MAJOR,
++		 MCDRVMODULEAPI_VERSION_MINOR);
++#ifdef MOBICORE_COMPONENT_BUILD_TAG
++	dev_info(mcd, "MobiCore %s\n", MOBICORE_COMPONENT_BUILD_TAG);
++#endif
++	/* Hardware does not support ARM TrustZone -> Cannot continue! */
++	if (!has_security_extensions()) {
++		MCDRV_DBG_ERROR(mcd,
++				"Hardware doesn't support ARM TrustZone!");
++		return -ENODEV;
++	}
++
++	/* Running in secure mode -> Cannot load the driver! */
++	if (is_secure_mode()) {
++		MCDRV_DBG_ERROR(mcd, "Running in secure MODE!");
++		return -ENODEV;
++	}
++
++	ret = mc_fastcall_init(&ctx);
++	if (ret)
++		goto error;
++
++	init_completion(&ctx.isr_comp);
++
++	/* initialize event counter for signaling of an IRQ to zero */
++	atomic_set(&ctx.isr_counter, 0);
++
++	/* set up S-SIQ interrupt handler */
++	mc_ssiq_irq = mc_ssiq_from_dt();
++	if (mc_ssiq_irq < 0) {
++		dev_info(mcd, "no MobiCore in the DT\n");
++		return -ENODEV;
++	}
++	ret = request_irq(MC_INTR_SSIQ, mc_ssiq_isr, IRQF_TRIGGER_RISING,
++			MC_ADMIN_DEVNODE, &ctx);
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "interrupt request failed");
++		goto err_req_irq;
++	}
++
++#ifdef MC_PM_RUNTIME
++	ret = mc_pm_initialize(&ctx);
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "Power Management init failed!");
++		goto free_isr;
++	}
++#endif
++
++	ret = create_devices();
++	if (ret != 0)
++		goto free_pm;
++
++	ret = mc_init_l2_tables();
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	ret = mc_pm_clock_initialize();
++#endif
++
++	/*
++	 * initialize unique number counter which we can use for
++	 * handles. It is limited to 2^32, but this should be
++	 * enough to be roll-over safe for us. We start with 1
++	 * instead of 0.
++	 */
++	atomic_set(&ctx.unique_counter, 1);
++
++	/* init list for contiguous buffers  */
++	INIT_LIST_HEAD(&ctx.cont_bufs);
++
++	/* init lock for the buffers list */
++	mutex_init(&ctx.bufs_lock);
++
++	memset(&ctx.mci_base, 0, sizeof(ctx.mci_base));
++	MCDRV_DBG(mcd, "initialized");
++	return 0;
++
++free_pm:
++#ifdef MC_PM_RUNTIME
++	mc_pm_free();
++free_isr:
++	free_irq(MC_INTR_SSIQ, &ctx);
++#endif
++err_req_irq:
++	mc_fastcall_destroy();
++error:
++	return ret;
++}
++
++/*
++ * This function removes this device driver from the Linux device manager .
++ */
++static void __exit mobicore_exit(void)
++{
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++#ifdef MC_MEM_TRACES
++	mobicore_log_free();
++#endif
++
++	mc_release_l2_tables();
++
++#ifdef MC_PM_RUNTIME
++	mc_pm_free();
++#endif
++
++	device_destroy(mc_device_class, mc_dev_admin);
++	device_destroy(mc_device_class, mc_dev_user);
++	class_destroy(mc_device_class);
++	unregister_chrdev_region(mc_dev_admin, MC_DEV_MAX);
++
++	free_irq(MC_INTR_SSIQ, &ctx);
++
++	mc_fastcall_destroy();
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	mc_pm_clock_finalize();
++#endif
++
++	MCDRV_DBG_VERBOSE(mcd, "exit");
++}
++
++/* Linux Driver Module Macros */
++module_init(mobicore_init);
++module_exit(mobicore_exit);
++MODULE_AUTHOR("Giesecke & Devrient GmbH");
++MODULE_AUTHOR("Trustonic Limited");
++MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("MobiCore driver");
+diff --git a/drivers/misc/mobicore/main.h b/drivers/misc/mobicore/main.h
+new file mode 100644
+index 000000000..871191e11
+--- /dev/null
++++ b/drivers/misc/mobicore/main.h
+@@ -0,0 +1,150 @@
++/*
++ * Header file of MobiCore Driver Kernel Module.
++ *
++ * Internal structures of the McDrvModule
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_MAIN_H_
++#define _MC_MAIN_H_
++
++#include <asm/pgtable.h>
++#include <linux/semaphore.h>
++#include <linux/completion.h>
++#include <linux/mutex.h>
++
++#include "public/mc_linux.h"
++/* Platform specific settings */
++#include "platform.h"
++
++#define MC_VERSION(major, minor) \
++		(((major & 0x0000ffff) << 16) | (minor & 0x0000ffff))
++
++/* Instance data for MobiCore Daemon and TLCs. */
++struct mc_instance {
++	/* lock for the instance */
++	struct mutex lock;
++	/* unique handle */
++	unsigned int handle;
++	bool admin;
++};
++
++/*
++ * Contiguous buffer allocated to TLCs.
++ * These buffers are uses as world shared memory (wsm) and shared with
++ * secure world.
++ * The virtual kernel address is added for a simpler search algorithm.
++ */
++struct mc_buffer {
++	struct list_head	list;
++	/* unique handle */
++	unsigned int		handle;
++	/* Number of references kept to this buffer */
++	atomic_t		usage;
++	/* virtual Kernel start address */
++	void			*addr;
++	/* virtual Userspace start address */
++	void			*uaddr;
++	/* physical start address */
++	void			*phys;
++	/* order of number of pages */
++	unsigned int		order;
++	uint32_t		len;
++	struct mc_instance	*instance;
++};
++
++/* MobiCore Driver Kernel Module context data. */
++struct mc_context {
++	/* MobiCore MCI information */
++	struct mc_buffer	mci_base;
++	/* MobiCore MCP buffer */
++	struct mc_mcp_buffer	*mcp;
++	/* event completion */
++	struct completion	isr_comp;
++	/* isr event counter */
++	unsigned int		evt_counter;
++	atomic_t		isr_counter;
++	/* ever incrementing counter */
++	atomic_t		unique_counter;
++	/* pointer to instance of daemon */
++	struct mc_instance	*daemon_inst;
++	/* pointer to instance of daemon */
++	struct task_struct	*daemon;
++	/* General list of contiguous buffers allocated by the kernel */
++	struct list_head	cont_bufs;
++	/* Lock for the list of contiguous buffers */
++	struct mutex		bufs_lock;
++};
++
++struct mc_sleep_mode {
++	uint16_t	SleepReq;
++	uint16_t	ReadyToSleep;
++};
++
++/* MobiCore is idle. No scheduling required. */
++#define SCHEDULE_IDLE		0
++/* MobiCore is non idle, scheduling is required. */
++#define SCHEDULE_NON_IDLE	1
++
++/* MobiCore status flags */
++struct mc_flags {
++	/*
++	 * Scheduling hint: if <> SCHEDULE_IDLE, MobiCore should
++	 * be scheduled by the NWd
++	 */
++	uint32_t		schedule;
++	/* State of sleep protocol */
++	struct mc_sleep_mode	sleep_mode;
++	/* Reserved for future use: Must not be interpreted */
++	uint32_t		rfu[2];
++};
++
++/* MCP buffer structure */
++struct mc_mcp_buffer {
++	/* MobiCore Flags */
++	struct mc_flags	flags;
++	uint32_t	rfu; /* MCP message buffer - ignore */
++};
++
++unsigned int get_unique_id(void);
++
++/* check if caller is MobiCore Daemon */
++static inline bool is_daemon(struct mc_instance *instance)
++{
++	if (!instance)
++		return false;
++	return instance->admin;
++}
++
++
++/* Initialize a new mobicore API instance object */
++struct mc_instance *mc_alloc_instance(void);
++/* Release a mobicore instance object and all objects related to it */
++int mc_release_instance(struct mc_instance *instance);
++
++/*
++ * mc_register_wsm_l2() - Create a L2 table from a virtual memory buffer which
++ * can be vmalloc or user space virtual memory
++ */
++int mc_register_wsm_l2(struct mc_instance *instance,
++	uint32_t buffer, uint32_t len,
++	uint32_t *handle, uint32_t *phys);
++/* Unregister the buffer mapped above */
++int mc_unregister_wsm_l2(struct mc_instance *instance, uint32_t handle);
++
++/* Allocate one mc_buffer of contiguous space */
++int mc_get_buffer(struct mc_instance *instance,
++	struct mc_buffer **buffer, unsigned long len);
++/* Free the buffer allocated above */
++int mc_free_buffer(struct mc_instance *instance, uint32_t handle);
++
++/* Check if the other end of the fd owns instance */
++bool mc_check_owner_fd(struct mc_instance *instance, int32_t fd);
++
++#endif /* _MC_MAIN_H_ */
+diff --git a/drivers/misc/mobicore/mem.c b/drivers/misc/mobicore/mem.c
+new file mode 100644
+index 000000000..b52da0c27
+--- /dev/null
++++ b/drivers/misc/mobicore/mem.c
+@@ -0,0 +1,703 @@
++/*
++ * MobiCore Driver Kernel Module.
++ *
++ * This module is written as a Linux device driver.
++ * This driver represents the command proxy on the lowest layer, from the
++ * secure world to the non secure world, and vice versa.
++ * This driver is located in the non secure world (Linux).
++ * This driver offers IOCTL commands, for access to the secure world, and has
++ * the interface from the secure world to the normal world.
++ * The access to the driver is possible with a file descriptor,
++ * which has to be created by the fd = open(/dev/mobicore) command.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#include "main.h"
++#include "debug.h"
++#include "mem.h"
++
++#include <linux/highmem.h>
++#include <linux/slab.h>
++#include <linux/kthread.h>
++#include <linux/pagemap.h>
++#include <linux/device.h>
++
++
++/* MobiCore memory context data */
++struct mc_mem_context mem_ctx;
++
++/* convert L2 PTE to page pointer */
++static inline struct page *l2_pte_to_page(pte_t pte)
++{
++	unsigned long phys_page_addr = ((unsigned long)pte & PAGE_MASK);
++	unsigned int pfn = phys_page_addr >> PAGE_SHIFT;
++	struct page *page = pfn_to_page(pfn);
++	return page;
++}
++
++/* convert page pointer to L2 PTE */
++static inline pte_t page_to_l2_pte(struct page *page)
++{
++	unsigned long pfn = page_to_pfn(page);
++	unsigned long phys_addr = (pfn << PAGE_SHIFT);
++	pte_t pte = (pte_t)(phys_addr & PAGE_MASK);
++	return pte;
++}
++
++static inline void release_page(struct page *page)
++{
++	SetPageDirty(page);
++
++	put_page(page);
++}
++
++static int lock_pages(struct task_struct *task, void *virt_start_page_addr,
++	int pages_no, struct page **pages)
++{
++	int locked_pages;
++
++	/* lock user pages, must hold the mmap_sem to do this. */
++	mmap_read_lock(task->mm);
++	locked_pages = get_user_pages_remote(task->mm,
++				(unsigned long)virt_start_page_addr,
++				pages_no, FOLL_WRITE, pages, NULL);
++	mmap_read_unlock(task->mm);
++
++	/* check if we could lock all pages. */
++	if (locked_pages != pages_no) {
++		MCDRV_DBG_ERROR(mcd, "get_user_pages() failed, locked_pages=%d",
++				locked_pages);
++		if (locked_pages > 0) {
++			/* release all locked pages. */
++			release_pages(pages, locked_pages);
++		}
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++/* Get kernel pointer to shared L2 table given a per-process reference */
++struct l2table *get_l2_table_kernel_virt(struct mc_l2_table *table)
++{
++	if (WARN(!table, "Invalid L2 table"))
++		return NULL;
++
++	if (WARN(!table->set, "Invalid L2 table set"))
++		return NULL;
++
++	if (WARN(!table->set->kernel_virt, "Invalid L2 pointer"))
++		return NULL;
++
++	return &(table->set->kernel_virt->table[table->idx]);
++}
++
++/* Get physical address of a shared L2 table given a per-process reference */
++struct l2table *get_l2_table_phys(struct mc_l2_table *table)
++{
++	if (WARN(!table, "Invalid L2 table"))
++		return NULL;
++	if (WARN(!table->set, "Invalid L2 table set"))
++		return NULL;
++	if (WARN(!table->set->kernel_virt, "Invalid L2 phys pointer"))
++		return NULL;
++
++	return &(table->set->phys->table[table->idx]);
++}
++
++static inline int in_use(struct mc_l2_table *table)
++{
++	return atomic_read(&table->usage) > 0;
++}
++
++/*
++ * Search the list of used l2 tables and return the one with the handle.
++ * Assumes the table_lock is taken.
++ */
++struct mc_l2_table *find_l2_table(unsigned int handle)
++{
++	struct mc_l2_table *table;
++
++	list_for_each_entry(table, &mem_ctx.l2_tables, list) {
++		if (table->handle == handle)
++			return table;
++	}
++	return NULL;
++}
++
++/*
++ * Allocate a new l2 table store plus L2_TABLES_PER_PAGE in the l2 free tables
++ * list. Assumes the table_lock is already taken by the caller above.
++ */
++static int alloc_table_store(void)
++{
++	unsigned long store;
++	struct mc_l2_tables_set *l2table_set;
++	struct mc_l2_table *l2table, *l2table2;
++	struct page *page;
++	int ret = 0, i;
++	/* temp list for holding the l2 tables */
++	LIST_HEAD(temp);
++
++	store = get_zeroed_page(GFP_KERNEL);
++	if (!store)
++		return -ENOMEM;
++
++	/*
++	 * Actually, locking is not necessary, because kernel
++	 * memory is not supposed to get swapped out. But we
++	 * play safe....
++	 */
++	page = virt_to_page((void *)store);
++	SetPageReserved(page);
++
++	/* add all the descriptors to the free descriptors list */
++	l2table_set = kmalloc(sizeof(*l2table_set), GFP_KERNEL | __GFP_ZERO);
++	if (l2table_set == NULL) {
++		ret = -ENOMEM;
++		goto free_store;
++	}
++	/* initialize */
++	l2table_set->kernel_virt = (void *)store;
++	l2table_set->page = page;
++	l2table_set->phys = (void *)virt_to_phys((void *)store);
++	/* the set is not yet used */
++	atomic_set(&l2table_set->used_tables, 0);
++
++	/* init add to list. */
++	INIT_LIST_HEAD(&(l2table_set->list));
++	list_add(&l2table_set->list, &mem_ctx.l2_tables_sets);
++
++	for (i = 0; i < L2_TABLES_PER_PAGE; i++) {
++		/* allocate a WSM L2 descriptor */
++		l2table  = kmalloc(sizeof(*l2table), GFP_KERNEL | __GFP_ZERO);
++		if (l2table == NULL) {
++			ret = -ENOMEM;
++			MCDRV_DBG_ERROR(mcd, "out of memory");
++			/* Free the full temp list and the store in this case */
++			goto free_temp_list;
++		}
++
++		/* set set reference */
++		l2table->set = l2table_set;
++		l2table->idx = i;
++		l2table->virt = get_l2_table_kernel_virt(l2table);
++		l2table->phys = (unsigned long)get_l2_table_phys(l2table);
++		atomic_set(&l2table->usage, 0);
++
++		/* add to temp list. */
++		INIT_LIST_HEAD(&l2table->list);
++		list_add_tail(&l2table->list, &temp);
++	}
++
++	/*
++	 * If everything went ok then merge the temp list with the global
++	 * free list
++	 */
++	list_splice_tail(&temp, &mem_ctx.free_l2_tables);
++	return 0;
++free_temp_list:
++	list_for_each_entry_safe(l2table, l2table2, &temp, list) {
++		kfree(l2table);
++	}
++
++	list_del(&l2table_set->list);
++
++free_store:
++	free_page(store);
++	return ret;
++
++}
++/*
++ * Get a l2 table from the free tables list or allocate a new one and
++ * initialize it. Assumes the table_lock is already taken.
++ */
++static struct mc_l2_table *alloc_l2_table(struct mc_instance *instance)
++{
++	int ret = 0;
++	struct mc_l2_table *table = NULL;
++
++	if (list_empty(&mem_ctx.free_l2_tables)) {
++		ret = alloc_table_store();
++		if (ret) {
++			MCDRV_DBG_ERROR(mcd, "Failed to allocate new store!");
++			return ERR_PTR(-ENOMEM);
++		}
++		/* if it's still empty something wrong has happened */
++		if (list_empty(&mem_ctx.free_l2_tables)) {
++			MCDRV_DBG_ERROR(mcd,
++					"Free list not updated correctly!");
++			return ERR_PTR(-EFAULT);
++		}
++	}
++
++	/* get a WSM L2 descriptor */
++	table  = list_first_entry(&mem_ctx.free_l2_tables,
++		struct mc_l2_table, list);
++	if (table == NULL) {
++		MCDRV_DBG_ERROR(mcd, "out of memory");
++		return ERR_PTR(-ENOMEM);
++	}
++	/* Move it to the used l2 tables list */
++	list_move_tail(&table->list, &mem_ctx.l2_tables);
++
++	table->handle = get_unique_id();
++	table->owner = instance;
++
++	atomic_inc(&table->set->used_tables);
++	atomic_inc(&table->usage);
++
++	MCDRV_DBG_VERBOSE(mcd,
++			  "chunkPhys=%p,idx=%d", table->set->phys, table->idx);
++
++	return table;
++}
++
++/*
++ * Frees the object associated with a l2 table. Initially the object is moved
++ * to the free tables list, but if all the 4 lists of the store are free
++ * then the store is also released.
++ * Assumes the table_lock is already taken.
++ */
++static void free_l2_table(struct mc_l2_table *table)
++{
++	struct mc_l2_tables_set *l2table_set;
++
++	if (WARN(!table, "Invalid table"))
++		return;
++
++	l2table_set = table->set;
++	if (WARN(!l2table_set, "Invalid table set"))
++		return;
++
++	list_move_tail(&table->list, &mem_ctx.free_l2_tables);
++
++	/* if nobody uses this set, we can release it. */
++	if (atomic_dec_and_test(&l2table_set->used_tables)) {
++		struct mc_l2_table *tmp;
++
++		/* remove from list */
++		list_del(&l2table_set->list);
++		/*
++		 * All the l2 tables are in the free list for this set
++		 * so we can just remove them from there
++		 */
++		list_for_each_entry_safe(table, tmp, &mem_ctx.free_l2_tables,
++					 list) {
++			if (table->set == l2table_set) {
++				list_del(&table->list);
++				kfree(table);
++			}
++		} /* end while */
++
++		/*
++		 * We shouldn't recover from this since it was some data
++		 * corruption before
++		 */
++		BUG_ON(!l2table_set->page);
++		ClearPageReserved(l2table_set->page);
++
++		BUG_ON(!l2table_set->kernel_virt);
++		free_page((unsigned long)l2table_set->kernel_virt);
++
++		kfree(l2table_set);
++	}
++}
++
++/*
++ * Create a L2 table in a WSM container that has been allocates previously.
++ * Assumes the table lock is already taken or there is no need to take like
++ * when first creating the l2 table the full list is locked.
++ *
++ * @task	pointer to task owning WSM
++ * @wsm_buffer	user space WSM start
++ * @wsm_len	WSM length
++ * @table	Pointer to L2 table details
++ */
++static int map_buffer(struct task_struct *task, void *wsm_buffer,
++		      unsigned int wsm_len, struct mc_l2_table *table)
++{
++	int		ret = 0;
++	unsigned int	i, nr_of_pages;
++	/* start address of the 4 KiB page of wsm_buffer */
++	void		*virt_addr_page;
++	struct page	*page;
++	struct l2table	*l2table;
++	struct page	**l2table_as_array_of_pointers_to_page;
++	/* page offset in wsm buffer */
++	unsigned int offset;
++
++	if (WARN(!wsm_buffer, "Invalid WSM buffer pointer"))
++		return -EINVAL;
++
++	if (WARN(wsm_len == 0, "Invalid WSM buffer length"))
++		return -EINVAL;
++
++	if (WARN(!table, "Invalid mapping table for WSM"))
++		return -EINVAL;
++
++	/* no size > 1Mib supported */
++	if (wsm_len > SZ_1M) {
++		MCDRV_DBG_ERROR(mcd, "size > 1 MiB");
++		return -EINVAL;
++	}
++
++	MCDRV_DBG_VERBOSE(mcd, "WSM addr=0x%p, len=0x%08x", wsm_buffer,
++			  wsm_len);
++
++	/* calculate page usage */
++	virt_addr_page = (void *)(((unsigned long)(wsm_buffer)) & PAGE_MASK);
++	offset = (unsigned int)	(((unsigned long)(wsm_buffer)) & (~PAGE_MASK));
++	nr_of_pages  = PAGE_ALIGN(offset + wsm_len) / PAGE_SIZE;
++
++	MCDRV_DBG_VERBOSE(mcd, "virt addr page start=0x%p, pages=%d",
++			  virt_addr_page, nr_of_pages);
++
++	/* L2 table can hold max 1MiB in 256 pages. */
++	if ((nr_of_pages * PAGE_SIZE) > SZ_1M) {
++		MCDRV_DBG_ERROR(mcd, "WSM paged exceed 1 MiB");
++		return -EINVAL;
++	}
++
++	l2table = table->virt;
++	/*
++	 * We use the memory for the L2 table to hold the pointer
++	 * and convert them later. This works, as everything comes
++	 * down to a 32 bit value.
++	 */
++	l2table_as_array_of_pointers_to_page = (struct page **)l2table;
++
++	/* Request comes from user space */
++	if (task != NULL && !is_vmalloc_addr(wsm_buffer)) {
++		/*
++		 * lock user page in memory, so they do not get swapped
++		 * out.
++		 * REV axh: Kernel 2.6.27 added a new get_user_pages_fast()
++		 * function, maybe it is called fast_gup() in some versions.
++		 * handle user process doing a fork().
++		 * Child should not get things.
++		 * http://osdir.com/ml/linux-media/2009-07/msg00813.html
++		 * http://lwn.net/Articles/275808/
++		 */
++		ret = lock_pages(task, virt_addr_page, nr_of_pages,
++				 l2table_as_array_of_pointers_to_page);
++		if (ret != 0) {
++			MCDRV_DBG_ERROR(mcd, "lock_user_pages() failed");
++			return ret;
++		}
++	}
++	/* Request comes from kernel space(cont buffer) */
++	else if (task == NULL && !is_vmalloc_addr(wsm_buffer)) {
++		void *uaddr = wsm_buffer;
++		for (i = 0; i < nr_of_pages; i++) {
++			page = virt_to_page(uaddr);
++			if (!page) {
++				MCDRV_DBG_ERROR(mcd, "failed to map address");
++				return -EINVAL;
++			}
++			get_page(page);
++			l2table_as_array_of_pointers_to_page[i] = page;
++			uaddr += PAGE_SIZE;
++		}
++	}
++	/* Request comes from kernel space(vmalloc buffer) */
++	else {
++		void *uaddr = wsm_buffer;
++		for (i = 0; i < nr_of_pages; i++) {
++			page = vmalloc_to_page(uaddr);
++			if (!page) {
++				MCDRV_DBG_ERROR(mcd, "failed to map address");
++				return -EINVAL;
++			}
++			get_page(page);
++			l2table_as_array_of_pointers_to_page[i] = page;
++			uaddr += PAGE_SIZE;
++		}
++	}
++
++	table->pages = nr_of_pages;
++
++	/*
++	 * create L2 Table entries.
++	 * used_l2table->table contains a list of page pointers here.
++	 * For a proper cleanup we have to ensure that the following
++	 * code either works and used_l2table contains a valid L2 table
++	 * - or fails and used_l2table->table contains the list of page
++	 * pointers.
++	 * Any mixed contents will make cleanup difficult.
++	 */
++	for (i = 0; i < nr_of_pages; i++) {
++		pte_t pte;
++		page = l2table_as_array_of_pointers_to_page[i];
++
++		/*
++		 * create L2 table entry, see ARM MMU docu for details
++		 * about flags stored in the lowest 12 bits.
++		 * As a side reference, the Article
++		 * "ARM's multiply-mapped memory mess"
++		 * found in the collection at
++		 * http://lwn.net/Articles/409032/
++		 * is also worth reading.
++		 */
++		pte = page_to_l2_pte(page)
++				| PTE_EXT_AP1 | PTE_EXT_AP0
++				| PTE_CACHEABLE | PTE_BUFFERABLE
++				| PTE_TYPE_SMALL | PTE_TYPE_EXT | PTE_EXT_NG;
++		/*
++		 * Linux uses different mappings for SMP systems(the
++		 * sharing flag is set for the pte. In order not to
++		 * confuse things too much in Mobicore make sure the
++		 * shared buffers have the same flags.
++		 * This should also be done in SWD side
++		 */
++#ifdef CONFIG_SMP
++		pte |= PTE_EXT_SHARED | PTE_EXT_TEX(1);
++#endif
++
++		l2table->table_entries[i] = pte;
++		MCDRV_DBG_VERBOSE(mcd, "L2 entry %d:  0x%08x", i,
++				  (unsigned int)(pte));
++	}
++
++	/* ensure rest of table is empty */
++	while (i < 255)
++		l2table->table_entries[i++] = (pte_t)0;
++
++
++	return ret;
++}
++
++/*
++ * Remove a L2 table in a WSM container. Afterwards the container may be
++ * released. Assumes the table_lock and the lock is taken.
++ */
++static void unmap_buffers(struct mc_l2_table *table)
++{
++	struct l2table *l2table;
++	int i;
++
++	if (WARN_ON(!table))
++		return;
++
++	/* found the table, now release the resources. */
++	MCDRV_DBG_VERBOSE(mcd, "clear L2 table, phys_base=%p, nr_of_pages=%d",
++			  (void *)table->phys, table->pages);
++
++	l2table = table->virt;
++
++	/* release all locked user space pages */
++	for (i = 0; i < table->pages; i++) {
++		/* convert physical entries from L2 table to page pointers */
++		pte_t pte = l2table->table_entries[i];
++		struct page *page = l2_pte_to_page(pte);
++		release_page(page);
++	}
++
++	/* remember that all pages have been freed */
++	table->pages = 0;
++}
++
++/* Delete a used l2 table. Assumes the table_lock and the lock is taken */
++static void unmap_l2_table(struct mc_l2_table *table)
++{
++	/* Check if it's not locked by other processes too! */
++	if (!atomic_dec_and_test(&table->usage))
++		return;
++
++	/* release if Nwd and Swd/MC do no longer use it. */
++	unmap_buffers(table);
++	free_l2_table(table);
++}
++
++int mc_free_l2_table(struct mc_instance *instance, uint32_t handle)
++{
++	struct mc_l2_table *table;
++	int ret = 0;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&mem_ctx.table_lock);
++	table = find_l2_table(handle);
++
++	if (table == NULL) {
++		MCDRV_DBG_VERBOSE(mcd, "entry not found");
++		ret = -EINVAL;
++		goto err_unlock;
++	}
++	if (instance != table->owner && !is_daemon(instance)) {
++		MCDRV_DBG_ERROR(mcd, "instance does no own it");
++		ret = -EPERM;
++		goto err_unlock;
++	}
++	/* free table (if no further locks exist) */
++	unmap_l2_table(table);
++err_unlock:
++	mutex_unlock(&mem_ctx.table_lock);
++
++	return ret;
++}
++
++int mc_lock_l2_table(struct mc_instance *instance, uint32_t handle)
++{
++	int ret = 0;
++	struct mc_l2_table *table = NULL;
++
++	if (WARN(!instance, "No instance data available"))
++		return -EFAULT;
++
++	mutex_lock(&mem_ctx.table_lock);
++	table = find_l2_table(handle);
++
++	if (table == NULL) {
++		MCDRV_DBG_VERBOSE(mcd, "entry not found %u", handle);
++		ret = -EINVAL;
++		goto table_err;
++	}
++	if (instance != table->owner && !is_daemon(instance)) {
++		MCDRV_DBG_ERROR(mcd, "instance does no own it");
++		ret = -EPERM;
++		goto table_err;
++	}
++
++	/* lock entry */
++	atomic_inc(&table->usage);
++table_err:
++	mutex_unlock(&mem_ctx.table_lock);
++	return ret;
++}
++/*
++ * Allocate L2 table and map buffer into it.
++ * That is, create respective table entries.
++ * Must hold Semaphore mem_ctx.wsm_l2_sem
++ */
++struct mc_l2_table *mc_alloc_l2_table(struct mc_instance *instance,
++	struct task_struct *task, void *wsm_buffer, unsigned int wsm_len)
++{
++	int ret = 0;
++	struct mc_l2_table *table;
++
++	if (WARN(!instance, "No instance data available"))
++		return ERR_PTR(-EFAULT);
++
++	mutex_lock(&mem_ctx.table_lock);
++	table = alloc_l2_table(instance);
++	if (IS_ERR(table)) {
++		MCDRV_DBG_ERROR(mcd, "allocate_used_l2_table() failed");
++		ret = -ENOMEM;
++		goto err_no_mem;
++	}
++
++	/* create the L2 page for the WSM */
++	ret = map_buffer(task, wsm_buffer, wsm_len, table);
++
++	if (ret != 0) {
++		MCDRV_DBG_ERROR(mcd, "map_buffer() failed");
++		unmap_l2_table(table);
++		goto err_no_mem;
++	}
++	MCDRV_DBG(mcd, "mapped buffer %p to table with handle %d @ %lx",
++		  wsm_buffer, table->handle, table->phys);
++
++	mutex_unlock(&mem_ctx.table_lock);
++	return table;
++err_no_mem:
++	mutex_unlock(&mem_ctx.table_lock);
++	return ERR_PTR(ret);
++}
++
++uint32_t mc_find_l2_table(uint32_t handle, int32_t fd)
++{
++	uint32_t ret = 0;
++	struct mc_l2_table *table = NULL;
++
++	mutex_lock(&mem_ctx.table_lock);
++	table = find_l2_table(handle);
++
++	if (table == NULL) {
++		MCDRV_DBG_ERROR(mcd, "entry not found %u", handle);
++		ret = 0;
++		goto table_err;
++	}
++
++	/*
++	 * It's safe here not to lock the instance since the owner of
++	 * the table will be cleared only with the table lock taken
++	 */
++	if (!mc_check_owner_fd(table->owner, fd)) {
++		MCDRV_DBG_ERROR(mcd, "not valid owner %u", handle);
++		ret = 0;
++		goto table_err;
++	}
++
++	ret = table->phys;
++table_err:
++	mutex_unlock(&mem_ctx.table_lock);
++	return ret;
++}
++
++void mc_clean_l2_tables(void)
++{
++	struct mc_l2_table *table, *tmp;
++
++	mutex_lock(&mem_ctx.table_lock);
++	/* Check if some WSM is orphaned. */
++	list_for_each_entry_safe(table, tmp, &mem_ctx.l2_tables, list) {
++		if (table->owner == NULL) {
++			MCDRV_DBG(mcd,
++				  "clearing orphaned WSM L2: p=%lx pages=%d",
++				  table->phys, table->pages);
++			unmap_l2_table(table);
++		}
++	}
++	mutex_unlock(&mem_ctx.table_lock);
++}
++
++void mc_clear_l2_tables(struct mc_instance *instance)
++{
++	struct mc_l2_table *table, *tmp;
++
++	mutex_lock(&mem_ctx.table_lock);
++	/* Check if some WSM is still in use. */
++	list_for_each_entry_safe(table, tmp, &mem_ctx.l2_tables, list) {
++		if (table->owner == instance) {
++			MCDRV_DBG(mcd, "release WSM L2: p=%lx pages=%d",
++				  table->phys, table->pages);
++			/* unlock app usage and free or mark it as orphan */
++			table->owner = NULL;
++			unmap_l2_table(table);
++		}
++	}
++	mutex_unlock(&mem_ctx.table_lock);
++}
++
++int mc_init_l2_tables(void)
++{
++	/* init list for WSM L2 chunks. */
++	INIT_LIST_HEAD(&mem_ctx.l2_tables_sets);
++
++	/* L2 table descriptor list. */
++	INIT_LIST_HEAD(&mem_ctx.l2_tables);
++
++	/* L2 table descriptor list. */
++	INIT_LIST_HEAD(&mem_ctx.free_l2_tables);
++
++	mutex_init(&mem_ctx.table_lock);
++
++	return 0;
++}
++
++void mc_release_l2_tables(void)
++{
++	struct mc_l2_table *table;
++	/* Check if some WSM is still in use. */
++	list_for_each_entry(table, &mem_ctx.l2_tables, list) {
++		WARN(1, "WSM L2 still in use: phys=%lx ,nr_of_pages=%d",
++		     table->phys, table->pages);
++	}
++}
+diff --git a/drivers/misc/mobicore/mem.h b/drivers/misc/mobicore/mem.h
+new file mode 100644
+index 000000000..397a6ccef
+--- /dev/null
++++ b/drivers/misc/mobicore/mem.h
+@@ -0,0 +1,128 @@
++/*
++ * MobiCore driver module.(interface to the secure world SWD)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_MEM_H_
++#define _MC_MEM_H_
++
++#define FREE_FROM_SWD	1
++#define FREE_FROM_NWD	0
++
++#define LOCKED_BY_APP	(1U << 0)
++#define LOCKED_BY_MC	(1U << 1)
++
++/*
++ * MobiCore specific page tables for world shared memory.
++ * Linux uses shadow page tables, see arch/arm/include/asm/pgtable-2level.
++ * MobiCore uses the default ARM format.
++ *
++ * Number of page table entries in one L2 table. This is ARM specific, an
++ * L2 table covers 1 MiB by using 256 entry referring to 4KiB pages each.
++ */
++#define MC_ARM_L2_TABLE_ENTRIES		256
++
++/* ARM level 2 (L2) table with 256 entries. Size: 1k */
++struct l2table {
++	pte_t	table_entries[MC_ARM_L2_TABLE_ENTRIES];
++};
++
++/* Number of pages for L2 tables. There are 4 table in each page. */
++#define L2_TABLES_PER_PAGE		4
++
++/* Store for four L2 tables in one 4kb page*/
++struct mc_l2_table_store {
++	struct l2table table[L2_TABLES_PER_PAGE];
++};
++
++/* Usage and maintenance information about mc_l2_table_store */
++struct mc_l2_tables_set {
++	struct list_head		list;
++	/* kernel virtual address */
++	struct mc_l2_table_store	*kernel_virt;
++	/* physical address */
++	struct mc_l2_table_store	*phys;
++	/* pointer to page struct */
++	struct page			*page;
++	/* How many pages from this set are used */
++	atomic_t			used_tables;
++};
++
++/*
++ * L2 table allocated to the Daemon or a TLC describing a world shared buffer.
++ * When users map a malloc()ed area into SWd, a L2 table is allocated.
++ * In addition, the area of maximum 1MB virtual address space is mapped into
++ * the L2 table and a handle for this table is returned to the user.
++ */
++struct mc_l2_table {
++	struct list_head	list;
++	/* Table lock */
++	struct mutex		lock;
++	/* handle as communicated to user mode */
++	unsigned int		handle;
++	/* Number of references kept to this l2 table */
++	atomic_t		usage;
++	/* owner of this L2 table */
++	struct mc_instance	*owner;
++	/* set describing where our L2 table is stored */
++	struct mc_l2_tables_set	*set;
++	/* index into L2 table set */
++	unsigned int		idx;
++	/* size of buffer */
++	unsigned int		pages;
++	/* virtual address*/
++	void			*virt;
++	unsigned long		phys;
++};
++
++/* MobiCore Driver Memory context data. */
++struct mc_mem_context {
++	struct mc_instance	*daemon_inst;
++	/* Backing store for L2 tables */
++	struct list_head	l2_tables_sets;
++	/* Bookkeeping for used L2 tables */
++	struct list_head	l2_tables;
++	/* Bookkeeping for free L2 tables */
++	struct list_head	free_l2_tables;
++	/* semaphore to synchronize access to above lists */
++	struct mutex		table_lock;
++};
++
++/*
++ * Allocate L2 table and map buffer into it.
++ * That is, create respective table entries.
++ */
++struct mc_l2_table *mc_alloc_l2_table(struct mc_instance *instance,
++	struct task_struct *task, void *wsm_buffer, unsigned int wsm_len);
++
++/* Delete all the l2 tables associated with an instance */
++void mc_clear_l2_tables(struct mc_instance *instance);
++
++/* Release all orphaned L2 tables */
++void mc_clean_l2_tables(void);
++
++/* Delete a used l2 table. */
++int mc_free_l2_table(struct mc_instance *instance, uint32_t handle);
++
++/*
++ * Lock a l2 table - the daemon adds +1 to refcount of the L2 table
++ * marking it in use by SWD so it doesn't get released when the TLC dies.
++ */
++int mc_lock_l2_table(struct mc_instance *instance, uint32_t handle);
++/* Unlock l2 table. */
++int mc_unlock_l2_table(struct mc_instance *instance, uint32_t handle);
++/* Return the phys address of l2 table. */
++uint32_t mc_find_l2_table(uint32_t handle, int32_t fd);
++/* Release all used l2 tables to Linux memory space */
++void mc_release_l2_tables(void);
++
++/* Initialize all l2 tables structure */
++int mc_init_l2_tables(void);
++
++#endif /* _MC_MEM_H_ */
+diff --git a/drivers/misc/mobicore/ops.c b/drivers/misc/mobicore/ops.c
+new file mode 100644
+index 000000000..0fd79b022
+--- /dev/null
++++ b/drivers/misc/mobicore/ops.c
+@@ -0,0 +1,290 @@
++/*
++ * MobiCore Driver Kernel Module.
++ *
++ * This module is written as a Linux device driver.
++ * This driver represents the command proxy on the lowest layer, from the
++ * secure world to the non secure world, and vice versa.
++ * This driver is located in the non secure world (Linux).
++ * This driver offers IOCTL commands, for access to the secure world, and has
++ * the interface from the secure world to the normal world.
++ * The access to the driver is possible with a file descriptor,
++ * which has to be created by the fd = open(/dev/mobicore) command.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/workqueue.h>
++#include <linux/cpu.h>
++
++#include "main.h"
++#include "fastcall.h"
++#include "ops.h"
++#include "mem.h"
++#include "pm.h"
++#include "debug.h"
++
++/* MobiCore context data */
++static struct mc_context *ctx;
++
++static inline long smc(union fc_generic *fc)
++{
++	/*
++	 * If we request sleep yields must be filtered out as they
++	 * make no sense
++	 */
++	if (ctx->mcp)
++		if (ctx->mcp->flags.sleep_mode.SleepReq) {
++			if (fc->as_in.cmd == MC_SMC_N_YIELD)
++				return MC_FC_RET_ERR_INVALID;
++		}
++	return _smc(fc);
++}
++
++#ifdef MC_FASTCALL_WORKER_THREAD
++
++static struct task_struct *fastcall_thread;
++static struct kthread_worker fastcall_worker;
++
++struct fastcall_work {
++	struct kthread_work work;
++	void *data;
++};
++
++static void fastcall_work_func(struct kthread_work *work)
++{
++	struct fastcall_work *fc_work =
++		container_of(work, struct fastcall_work, work);
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	mc_pm_clock_enable();
++#endif
++
++	smc(fc_work->data);
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	mc_pm_clock_disable();
++#endif
++}
++
++void mc_fastcall(void *data)
++{
++	struct fastcall_work fc_work = {
++		KTHREAD_WORK_INIT(fc_work.work, fastcall_work_func),
++		.data = data,
++	};
++
++	kthread_queue_work(&fastcall_worker, &fc_work.work);
++	kthread_flush_work(&fc_work.work);
++}
++
++int mc_fastcall_init(struct mc_context *context)
++{
++	int ret = 0;
++
++	ctx = context;
++
++	kthread_init_worker(&fastcall_worker);
++	fastcall_thread = kthread_create(kthread_worker_fn, &fastcall_worker,
++					 "mc_fastcall");
++	if (IS_ERR(fastcall_thread)) {
++		ret = PTR_ERR(fastcall_thread);
++		fastcall_thread = NULL;
++		MCDRV_DBG_ERROR(mcd, "cannot create fastcall wq (%d)", ret);
++		return ret;
++	}
++
++	/* this thread MUST run on CPU 0 */
++	kthread_bind(fastcall_thread, 0);
++	wake_up_process(fastcall_thread);
++
++	return 0;
++}
++
++void mc_fastcall_destroy(void)
++{
++	if (!IS_ERR_OR_NULL(fastcall_thread)) {
++		kthread_stop(fastcall_thread);
++		fastcall_thread = NULL;
++	}
++}
++#else
++
++struct fastcall_work_struct {
++	struct work_struct work;
++	void *data;
++};
++
++static void fastcall_work_func(struct work_struct *work)
++{
++	struct fastcall_work_struct *fc_work =
++		container_of(work, struct fastcall_work_struct, work);
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	mc_pm_clock_enable();
++#endif
++
++	smc(fc_work->data);
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	mc_pm_clock_disable();
++#endif
++}
++
++void mc_fastcall(void *data)
++{
++	struct fastcall_work_struct work = {
++		.data = data,
++	};
++	INIT_WORK(&work.work, fastcall_work_func);
++	schedule_work_on(0, &work.work);
++
++	flush_work(&work.work);
++}
++
++int mc_fastcall_init(struct mc_context *context)
++{
++	ctx = context;
++	return 0;
++};
++
++void mc_fastcall_destroy(void) {};
++#endif
++
++int mc_info(uint32_t ext_info_id, uint32_t *state, uint32_t *ext_info)
++{
++	int ret = 0;
++	union mc_fc_info fc_info;
++
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	memset(&fc_info, 0, sizeof(fc_info));
++	fc_info.as_in.cmd = MC_FC_INFO;
++	fc_info.as_in.ext_info_id = ext_info_id;
++
++	MCDRV_DBG(mcd, "fc_info <- cmd=0x%08x, ext_info_id=0x%08x",
++		  fc_info.as_in.cmd, fc_info.as_in.ext_info_id);
++
++	mc_fastcall(&(fc_info.as_generic));
++
++	MCDRV_DBG(mcd,
++		  "fc_info -> r=0x%08x ret=0x%08x state=0x%08x "
++		  "ext_info=0x%08x",
++		  fc_info.as_out.resp,
++		  fc_info.as_out.ret,
++		  fc_info.as_out.state,
++		  fc_info.as_out.ext_info);
++
++	ret = convert_fc_ret(fc_info.as_out.ret);
++
++	*state  = fc_info.as_out.state;
++	*ext_info = fc_info.as_out.ext_info;
++
++	MCDRV_DBG_VERBOSE(mcd, "exit with %d/0x%08X", ret, ret);
++
++	return ret;
++}
++
++/* Yield to MobiCore */
++int mc_yield(void)
++{
++	int ret = 0;
++	union fc_generic yield;
++
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	memset(&yield, 0, sizeof(yield));
++	yield.as_in.cmd = MC_SMC_N_YIELD;
++	mc_fastcall(&yield);
++	ret = convert_fc_ret(yield.as_out.ret);
++
++	return ret;
++}
++
++/* call common notify */
++int mc_nsiq(void)
++{
++	int ret = 0;
++	union fc_generic nsiq;
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	memset(&nsiq, 0, sizeof(nsiq));
++	nsiq.as_in.cmd = MC_SMC_N_SIQ;
++	mc_fastcall(&nsiq);
++	ret = convert_fc_ret(nsiq.as_out.ret);
++
++	return ret;
++}
++
++/* call common notify */
++int _nsiq(void)
++{
++	int ret = 0;
++	union fc_generic nsiq;
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	memset(&nsiq, 0, sizeof(nsiq));
++	nsiq.as_in.cmd = MC_SMC_N_SIQ;
++	_smc(&nsiq);
++	ret = convert_fc_ret(nsiq.as_out.ret);
++
++	return ret;
++}
++
++/* Call the INIT fastcall to setup MobiCore initialization */
++int mc_init(uint32_t base, uint32_t nq_offset, uint32_t nq_length,
++	uint32_t mcp_offset, uint32_t mcp_length)
++{
++	int ret = 0;
++	union mc_fc_init fc_init;
++
++	MCDRV_DBG_VERBOSE(mcd, "enter");
++
++	memset(&fc_init, 0, sizeof(fc_init));
++
++	fc_init.as_in.cmd = MC_FC_INIT;
++	/* base address of mci buffer 4KB aligned */
++	fc_init.as_in.base = base;
++	/* notification buffer start/length [16:16] [start, length] */
++	fc_init.as_in.nq_info = (nq_offset << 16) | (nq_length & 0xFFFF);
++	/* mcp buffer start/length [16:16] [start, length] */
++	fc_init.as_in.mcp_info = (mcp_offset << 16) | (mcp_length & 0xFFFF);
++
++	/*
++	 * Set KMOD notification queue to start of MCI
++	 * mciInfo was already set up in mmap
++	 */
++	MCDRV_DBG(mcd,
++		  "cmd=0x%08x, base=0x%08x,nq_info=0x%08x, mcp_info=0x%08x",
++		  fc_init.as_in.cmd, fc_init.as_in.base, fc_init.as_in.nq_info,
++		  fc_init.as_in.mcp_info);
++
++	mc_fastcall(&fc_init.as_generic);
++
++	MCDRV_DBG(mcd, "out cmd=0x%08x, ret=0x%08x", fc_init.as_out.resp,
++		  fc_init.as_out.ret);
++
++	ret = convert_fc_ret(fc_init.as_out.ret);
++
++	MCDRV_DBG_VERBOSE(mcd, "exit with %d/0x%08X", ret, ret);
++
++	return ret;
++}
++
++/* Return MobiCore driver version */
++uint32_t mc_get_version(void)
++{
++	MCDRV_DBG(mcd, "MobiCore driver version is %i.%i",
++		  MCDRVMODULEAPI_VERSION_MAJOR,
++		  MCDRVMODULEAPI_VERSION_MINOR);
++
++	return MC_VERSION(MCDRVMODULEAPI_VERSION_MAJOR,
++					MCDRVMODULEAPI_VERSION_MINOR);
++}
+diff --git a/drivers/misc/mobicore/ops.h b/drivers/misc/mobicore/ops.h
+new file mode 100644
+index 000000000..910c1f49d
+--- /dev/null
++++ b/drivers/misc/mobicore/ops.h
+@@ -0,0 +1,32 @@
++/*
++ * MobiCore driver module.(interface to the secure world SWD)
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_OPS_H_
++#define _MC_OPS_H_
++
++#include <linux/workqueue.h>
++#include "fastcall.h"
++
++int mc_yield(void);
++int mc_nsiq(void);
++int _nsiq(void);
++uint32_t mc_get_version(void);
++
++int mc_info(uint32_t ext_info_id, uint32_t *state, uint32_t *ext_info);
++int mc_init(uint32_t base, uint32_t  nq_offset, uint32_t  nq_length,
++	    uint32_t mcp_offset, uint32_t  mcp_length);
++
++void mc_fastcall(void *data);
++
++int mc_fastcall_init(struct mc_context *context);
++void mc_fastcall_destroy(void);
++
++#endif /* _MC_OPS_H_ */
+diff --git a/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h b/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
+new file mode 100644
+index 000000000..768d53091
+--- /dev/null
++++ b/drivers/misc/mobicore/platforms/EXYNOS_5420_STD/platform.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Exynos5420 t-base-200 platform (mainline): SSIQ comes from the DT. */
++#ifndef _MC_DRV_PLATFORM_H_
++#define _MC_DRV_PLATFORM_H_
++
++/* MobiCore notification interrupt (GIC SPI 223), resolved from the DT */
++extern int mc_ssiq_irq;
++#define MC_INTR_SSIQ	mc_ssiq_irq
++
++#define MC_MEM_TRACES
++#define MC_FASTCALL_WORKER_THREAD
++
++#endif /* _MC_DRV_PLATFORM_H_ */
+diff --git a/drivers/misc/mobicore/pm.c b/drivers/misc/mobicore/pm.c
+new file mode 100644
+index 000000000..326a3b0a0
+--- /dev/null
++++ b/drivers/misc/mobicore/pm.c
+@@ -0,0 +1,297 @@
++/*
++ * MobiCore Driver Kernel Module.
++ * This module is written as a Linux device driver.
++ * This driver represents the command proxy on the lowest layer, from the
++ * secure world to the non secure world, and vice versa.
++ * This driver is located in the non secure world (Linux).
++ * This driver offers IOCTL commands, for access to the secure world, and has
++ * the interface from the secure world to the normal world.
++ * The access to the driver is possible with a file descriptor,
++ * which has to be created by the fd = open(/dev/mobicore) command.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#include <linux/module.h>
++#include <linux/timer.h>
++#include <linux/suspend.h>
++#include <linux/device.h>
++
++#include "main.h"
++#include "pm.h"
++#include "fastcall.h"
++#include "ops.h"
++#include "logging.h"
++#include "debug.h"
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++	#include <linux/clk.h>
++	#include <linux/err.h>
++
++	struct clk *mc_ce_iface_clk = NULL;
++	struct clk *mc_ce_core_clk = NULL;
++	struct clk *mc_ce_bus_clk = NULL;
++#endif /* MC_CRYPTO_CLOCK_MANAGEMENT */
++
++#ifdef MC_PM_RUNTIME
++
++static struct mc_context *ctx;
++
++static bool sleep_ready(void)
++{
++	if (!ctx->mcp)
++		return false;
++
++	if (!(ctx->mcp->flags.sleep_mode.ReadyToSleep & READY_TO_SLEEP))
++		return false;
++
++	return true;
++}
++
++static void mc_suspend_handler(struct work_struct *work)
++{
++	if (!ctx->mcp)
++		return;
++
++	ctx->mcp->flags.sleep_mode.SleepReq = REQ_TO_SLEEP;
++	_nsiq();
++}
++DECLARE_WORK(suspend_work, mc_suspend_handler);
++
++static inline void dump_sleep_params(struct mc_flags *flags)
++{
++	MCDRV_DBG(mcd, "MobiCore IDLE=%d!", flags->schedule);
++	MCDRV_DBG(mcd,
++		  "MobiCore Request Sleep=%d!", flags->sleep_mode.SleepReq);
++	MCDRV_DBG(mcd,
++		  "MobiCore Sleep Ready=%d!", flags->sleep_mode.ReadyToSleep);
++}
++
++static int mc_suspend_notifier(struct notifier_block *nb,
++	unsigned long event, void *dummy)
++{
++	struct mc_mcp_buffer *mcp = ctx->mcp;
++	/* We have noting to say if MobiCore is not initialized */
++	if (!mcp)
++		return 0;
++
++#ifdef MC_MEM_TRACES
++	mobicore_log_read();
++#endif
++
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		/*
++		 * Make sure we have finished all the work otherwise
++		 * we end up in a race condition
++		 */
++		cancel_work_sync(&suspend_work);
++		/*
++		 * We can't go to sleep if MobiCore is not IDLE
++		 * or not Ready to sleep
++		 */
++		dump_sleep_params(&mcp->flags);
++		if (!sleep_ready()) {
++			ctx->mcp->flags.sleep_mode.SleepReq = REQ_TO_SLEEP;
++			schedule_work_on(0, &suspend_work);
++			flush_work(&suspend_work);
++			if (!sleep_ready()) {
++				dump_sleep_params(&mcp->flags);
++				ctx->mcp->flags.sleep_mode.SleepReq = 0;
++				MCDRV_DBG_ERROR(mcd, "MobiCore can't SLEEP!");
++				return NOTIFY_BAD;
++			}
++		}
++		break;
++	case PM_POST_SUSPEND:
++		MCDRV_DBG(mcd, "Resume MobiCore system!");
++		ctx->mcp->flags.sleep_mode.SleepReq = 0;
++		break;
++	default:
++		break;
++	}
++	return 0;
++}
++
++static struct notifier_block mc_notif_block = {
++	.notifier_call = mc_suspend_notifier,
++};
++
++#ifdef MC_BL_NOTIFIER
++
++static int bL_switcher_notifier_handler(struct notifier_block *this,
++			unsigned long event, void *ptr)
++{
++	unsigned int mpidr, cpu, cluster;
++	struct mc_mcp_buffer *mcp = ctx->mcp;
++
++	if (!mcp)
++		return 0;
++
++	asm volatile ("mrc\tp15, 0, %0, c0, c0, 5" : "=r" (mpidr));
++	cpu = mpidr & 0x3;
++	cluster = (mpidr >> 8) & 0xf;
++	MCDRV_DBG(mcd, "%s switching!!, cpu: %u, Out=%u",
++		  (event == SWITCH_ENTER ? "Before" : "After"), cpu, cluster);
++
++	if (cpu != 0)
++		return 0;
++
++	switch (event) {
++	case SWITCH_ENTER:
++		if (!sleep_ready()) {
++			ctx->mcp->flags.sleep_mode.SleepReq = REQ_TO_SLEEP;
++			_nsiq();
++			/*
++			 * By this time we should be ready for sleep or we are
++			 * in the middle of something important
++			 */
++			if (!sleep_ready()) {
++				dump_sleep_params(&mcp->flags);
++				MCDRV_DBG(mcd,
++					  "MobiCore: Don't allow switch!");
++				ctx->mcp->flags.sleep_mode.SleepReq = 0;
++				return -EPERM;
++			}
++		}
++		break;
++	case SWITCH_EXIT:
++			ctx->mcp->flags.sleep_mode.SleepReq = 0;
++			break;
++	default:
++		MCDRV_DBG(mcd, "MobiCore: Unknown switch event!");
++	}
++
++	return 0;
++}
++
++static struct notifier_block switcher_nb = {
++	.notifier_call = bL_switcher_notifier_handler,
++};
++#endif
++
++int mc_pm_initialize(struct mc_context *context)
++{
++	int ret = 0;
++
++	ctx = context;
++
++	ret = register_pm_notifier(&mc_notif_block);
++	if (ret)
++		MCDRV_DBG_ERROR(mcd, "device pm register failed");
++#ifdef MC_BL_NOTIFIER
++	if (register_bL_swicher_notifier(&switcher_nb))
++		MCDRV_DBG_ERROR(mcd,
++				"Failed to register to bL_switcher_notifier");
++#endif
++
++	return ret;
++}
++
++int mc_pm_free(void)
++{
++	int ret = unregister_pm_notifier(&mc_notif_block);
++	if (ret)
++		MCDRV_DBG_ERROR(mcd, "device pm unregister failed");
++#ifdef MC_BL_NOTIFIER
++	ret = unregister_bL_swicher_notifier(&switcher_nb);
++	if (ret)
++		MCDRV_DBG_ERROR(mcd, "device bl unregister failed");
++#endif
++	return ret;
++}
++
++#endif /* MC_PM_RUNTIME */
++
++#ifdef MC_CRYPTO_CLOCK_MANAGEMENT
++
++int mc_pm_clock_initialize(void)
++{
++	int ret = 0;
++
++	/* Get core clk */
++	mc_ce_core_clk = clk_get(mcd, "core_clk");
++	if (IS_ERR(mc_ce_core_clk)) {
++		ret = PTR_ERR(mc_ce_core_clk);
++		MCDRV_DBG_ERROR(mcd, "cannot get core clock");
++		goto error;
++	}
++	/* Get Interface clk */
++	mc_ce_iface_clk = clk_get(mcd, "iface_clk");
++	if (IS_ERR(mc_ce_iface_clk)) {
++		clk_put(mc_ce_core_clk);
++		ret = PTR_ERR(mc_ce_iface_clk);
++		MCDRV_DBG_ERROR(mcd, "cannot get iface clock");
++		goto error;
++	}
++	/* Get AXI clk */
++	mc_ce_bus_clk = clk_get(mcd, "bus_clk");
++	if (IS_ERR(mc_ce_bus_clk)) {
++		clk_put(mc_ce_iface_clk);
++		clk_put(mc_ce_core_clk);
++		ret = PTR_ERR(mc_ce_bus_clk);
++		MCDRV_DBG_ERROR(mcd, "cannot get AXI bus clock");
++		goto error;
++	}
++	return ret;
++
++error:
++	mc_ce_core_clk = NULL;
++	mc_ce_iface_clk = NULL;
++	mc_ce_bus_clk = NULL;
++
++	return ret;
++}
++
++void mc_pm_clock_finalize(void)
++{
++	if (mc_ce_iface_clk != NULL)
++		clk_put(mc_ce_iface_clk);
++
++	if (mc_ce_core_clk != NULL)
++		clk_put(mc_ce_core_clk);
++
++	if (mc_ce_bus_clk != NULL)
++		clk_put(mc_ce_bus_clk);
++}
++
++int mc_pm_clock_enable(void)
++{
++	int rc = 0;
++
++	rc = clk_prepare_enable(mc_ce_core_clk);
++	if (rc) {
++		MCDRV_DBG_ERROR(mcd, "cannot enable clock");
++	} else {
++		rc = clk_prepare_enable(mc_ce_iface_clk);
++		if (rc) {
++			clk_disable_unprepare(mc_ce_core_clk);
++			MCDRV_DBG_ERROR(mcd, "cannot enable clock");
++		} else {
++			rc = clk_prepare_enable(mc_ce_bus_clk);
++			if (rc) {
++				clk_disable_unprepare(mc_ce_iface_clk);
++				MCDRV_DBG_ERROR(mcd, "cannot enable clock");
++			}
++		}
++	}
++	return rc;
++}
++
++void mc_pm_clock_disable(void)
++{
++	if (mc_ce_iface_clk != NULL)
++		clk_disable_unprepare(mc_ce_iface_clk);
++
++	if (mc_ce_core_clk != NULL)
++		clk_disable_unprepare(mc_ce_core_clk);
++
++	if (mc_ce_bus_clk != NULL)
++		clk_disable_unprepare(mc_ce_bus_clk);
++}
++
++#endif /* MC_CRYPTO_CLOCK_MANAGEMENT */
+diff --git a/drivers/misc/mobicore/pm.h b/drivers/misc/mobicore/pm.h
+new file mode 100644
+index 000000000..332da34d9
+--- /dev/null
++++ b/drivers/misc/mobicore/pm.h
+@@ -0,0 +1,43 @@
++/*
++ * Header file of MobiCore Driver Kernel Module.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2009-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_PM_H_
++#define _MC_PM_H_
++
++#include "main.h"
++#ifdef MC_BL_NOTIFIER
++#include <asm/bL_switcher.h>
++#endif
++
++
++#define NO_SLEEP_REQ	0
++#define REQ_TO_SLEEP	1
++
++#define NORMAL_EXECUTION	0
++#define READY_TO_SLEEP		1
++
++/* How much time after resume the daemon should backoff */
++#define DAEMON_BACKOFF_TIME	500
++
++/* Initialize Power Management */
++int mc_pm_initialize(struct mc_context *context);
++/* Free all Power Management resources*/
++int mc_pm_free(void);
++/* Initialize secure crypto clocks */
++int mc_pm_clock_initialize(void);
++/* Free secure crypto clocks */
++void mc_pm_clock_finalize(void);
++/* Enable secure crypto clocks */
++int mc_pm_clock_enable(void);
++/* Disable secure crypto clocks */
++void mc_pm_clock_disable(void);
++
++#endif /* _MC_PM_H_ */
+diff --git a/drivers/misc/mobicore/public/mc_kernel_api.h b/drivers/misc/mobicore/public/mc_kernel_api.h
+new file mode 100644
+index 000000000..cca0636b0
+--- /dev/null
++++ b/drivers/misc/mobicore/public/mc_kernel_api.h
+@@ -0,0 +1,77 @@
++/*
++ * Interface to be used by module MobiCoreKernelAPI.
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2010-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#ifndef _MC_KERNEL_API_H_
++#define _MC_KERNEL_API_H_
++
++struct mc_instance;
++
++/*
++ * mobicore_open() - Initialize a new MobiCore API instance object
++ *
++ * Returns a MobiCore Instance or NULL if no allocation was possible.
++ */
++struct mc_instance *mobicore_open(void);
++
++/*
++ * mobicore_release() - Release a MobiCore instance object
++ * @instance:		MobiCore instance
++ *
++ * Returns 0 if Ok or -E ERROR
++ */
++int mobicore_release(struct mc_instance *instance);
++
++/*
++ * mobicore_allocate_wsm() - Allocate MobiCore WSM
++ * @instance:		instance data for MobiCore Daemon and TLCs
++ * @requested_size:	memory size requested in bytes
++ * @handle:		pointer to handle
++ * @kernel_virt_addr:	virtual user start address
++ * @phys_addr:		physical start address
++ *
++ * Returns 0 if OK
++ */
++int mobicore_allocate_wsm(struct mc_instance *instance,
++			  unsigned long requested_size, uint32_t *handle,
++			  void **virt_kernel_addr, void **phys_addr);
++
++/*
++ * mobicore_free() - Free a WSM buffer allocated with mobicore_allocate_wsm
++ * @instance:		instance data for MobiCore Daemon and TLCs
++ * @handle:		handle of the buffer
++ *
++ * Returns 0 if OK
++ */
++int mobicore_free_wsm(struct mc_instance *instance, uint32_t handle);
++
++/*
++ * mobicore_map_vmem() - Map a virtual memory buffer structure to Mobicore
++ * @instance:		instance data for MobiCore Daemon and TLCs
++ * @addr:		address of the buffer (NB it must be kernel virtual!)
++ * @len:		buffer length (in bytes)
++ * @handle:		unique handle
++ * @phys:		pointer for physical address of L2 table
++ *
++ * Returns 0 if no error
++ */
++int mobicore_map_vmem(struct mc_instance *instance, void *addr,
++		      uint32_t len, uint32_t *handle, uint32_t *phys);
++
++/*
++ * mobicore_unmap_vmem() - Unmap a virtual memory buffer from MobiCore
++ * @instance:		instance data for MobiCore Daemon and TLCs
++ * @handle:		unique handle
++ *
++ * Returns 0 if no error
++ */
++int mobicore_unmap_vmem(struct mc_instance *instance, uint32_t handle);
++
++#endif /* _MC_KERNEL_API_H_ */
+diff --git a/drivers/misc/mobicore/public/mc_linux.h b/drivers/misc/mobicore/public/mc_linux.h
+new file mode 100644
+index 000000000..7870f94dc
+--- /dev/null
++++ b/drivers/misc/mobicore/public/mc_linux.h
+@@ -0,0 +1,237 @@
++/*
++ * The MobiCore Driver Kernel Module is a Linux device driver, which represents
++ * the command proxy on the lowest layer to the secure world (Swd). Additional
++ * services like memory allocation via mmap and generation of a L2 tables for
++ * given virtual memory are also supported. IRQ functionality receives
++ * information from the SWd in the non secure world (NWd).
++ * As customary the driver is handled as linux device driver with "open",
++ * "close" and "ioctl" commands. Access to the driver is possible after the
++ * device "/dev/mobicore" has been opened.
++ * The MobiCore Driver Kernel Module must be installed via
++ * "insmod mcDrvModule.ko".
++ *
++ * <-- Copyright Giesecke & Devrient GmbH 2010-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *	notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *	notice, this list of conditions and the following disclaimer in the
++ *	documentation and/or other materials provided with the distribution.
++ * 3. The name of the author may not be used to endorse or promote
++ *	products derived from this software without specific prior
++ *	written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS
++ * OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
++ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
++ * GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef _MC_LINUX_H_
++#define _MC_LINUX_H_
++
++#include "version.h"
++
++#ifndef __KERNEL__
++#include <stdint.h>
++#endif
++
++#define MC_ADMIN_DEVNODE	"mobicore"
++#define MC_USER_DEVNODE		"mobicore-user"
++
++/*
++ * Data exchange structure of the MC_DRV_MODULE_INIT ioctl command.
++ * INIT request data to SWD
++ */
++struct mc_ioctl_init {
++	/* notification buffer start/length [16:16] [start, length] */
++	uint32_t  nq_offset;
++	/* length of notification queue */
++	uint32_t  nq_length;
++	/* mcp buffer start/length [16:16] [start, length] */
++	uint32_t  mcp_offset;
++	/* length of mcp buffer */
++	uint32_t  mcp_length;
++};
++
++/*
++ * Data exchange structure of the MC_DRV_MODULE_INFO ioctl command.
++ * INFO request data to the SWD
++ */
++struct mc_ioctl_info {
++	uint32_t  ext_info_id;	/* extended info ID */
++	uint32_t  state;	/* state */
++	uint32_t  ext_info;	/* extended info */
++};
++
++/*
++ * Data exchange structure of the MC_IO_MAP_WSM, MC_IO_MAP_MCI, and
++ *				  MC_IO_MAP_PWSM commands.
++ *
++ * Allocate a contiguous memory buffer for a process.
++ * The physical address can be used as for later calls to mmap.
++ * The handle can be used to communicate about this buffer to the Daemon.
++ * For MC_IO_MAP_MCI command, the reused field indicates that MCI was set up
++ * already. I.e. Daemon was restarted.
++ */
++struct mc_ioctl_map {
++	size_t	      len;	/* Buffer length */
++	uint32_t      handle;	/* WSM handle */
++	unsigned long addr;	/* Virtual address */
++	unsigned long phys_addr;/* physical address of WSM (or NULL) */
++	bool	      reused;	/* if WSM memory was reused, or new allocated */
++};
++
++/*
++ * Data exchange structure of the MC_IO_REG_WSM command.
++ *
++ * Allocates a physical L2 table and maps the buffer into this page.
++ * Returns the physical address of the L2 table.
++ * The page alignment will be created and the appropriated pSize and pOffsetL2
++ * will be modified to the used values.
++ */
++struct mc_ioctl_reg_wsm {
++	uint32_t buffer;	/* base address of the virtual address  */
++	uint32_t len;		/* size of the virtual address space */
++	uint32_t pid;		/* process id */
++	uint32_t handle;	/* driver handle for locked memory */
++	uint32_t table_phys;	/* physical address of the L2 table */
++};
++
++
++/*
++ * Data exchange structure of the MC_DRV_MODULE_FC_EXECUTE ioctl command.
++ * internal, unsupported
++ */
++struct mc_ioctl_execute {
++	/* base address of mobicore binary */
++	uint32_t phys_start_addr;
++	/* length of DDR area */
++	uint32_t length;
++};
++
++/*
++ * Data exchange structure of the MC_IO_RESOLVE_CONT_WSM ioctl command.
++ */
++struct mc_ioctl_resolv_cont_wsm {
++	/* driver handle for buffer */
++	uint32_t handle;
++	/* base address of memory */
++	uint32_t phys;
++	/* length memory */
++	uint32_t length;
++	/* fd to owner of the buffer */
++	int32_t fd;
++};
++
++/*
++ * Data exchange structure of the MC_IO_RESOLVE_WSM ioctl command.
++ */
++struct mc_ioctl_resolv_wsm {
++	/* driver handle for buffer */
++	uint32_t handle;
++	/* fd to owner of the buffer */
++	int32_t fd;
++	/* base address of memory */
++	uint32_t phys;
++};
++
++
++/*
++ * defines for the ioctl mobicore driver module function call from user space.
++ */
++/* MobiCore IOCTL magic number */
++#define MC_IOC_MAGIC	'M'
++
++#define MC_IO_INIT		_IOWR(MC_IOC_MAGIC, 0, struct mc_ioctl_init)
++#define MC_IO_INFO		_IOWR(MC_IOC_MAGIC, 1, struct mc_ioctl_info)
++#define MC_IO_VERSION		_IOR(MC_IOC_MAGIC, 2, uint32_t)
++/*
++ * ioctl parameter to send the YIELD command to the SWD.
++ * Only possible in Privileged Mode.
++ * ioctl(fd, MC_DRV_MODULE_YIELD)
++ */
++#define MC_IO_YIELD		_IO(MC_IOC_MAGIC, 3)
++/*
++ * ioctl parameter to send the NSIQ signal to the SWD.
++ * Only possible in Privileged Mode
++ * ioctl(fd, MC_DRV_MODULE_NSIQ)
++ */
++#define MC_IO_NSIQ		_IO(MC_IOC_MAGIC, 4)
++/*
++ * Free's memory which is formerly allocated by the driver's mmap
++ * command. The parameter must be this mmaped address.
++ * The internal instance data regarding to this address are deleted as
++ * well as each according memory page and its appropriated reserved bit
++ * is cleared (ClearPageReserved).
++ * Usage: ioctl(fd, MC_DRV_MODULE_FREE, &address) with address being of
++ * type long address
++ */
++#define MC_IO_FREE		_IO(MC_IOC_MAGIC, 5)
++/*
++ * Creates a L2 Table of the given base address and the size of the
++ * data.
++ * Parameter: mc_ioctl_app_reg_wsm_l2_params
++ */
++#define MC_IO_REG_WSM		_IOWR(MC_IOC_MAGIC, 6, struct mc_ioctl_reg_wsm)
++#define MC_IO_UNREG_WSM		_IO(MC_IOC_MAGIC, 7)
++#define MC_IO_LOCK_WSM		_IO(MC_IOC_MAGIC, 8)
++#define MC_IO_UNLOCK_WSM	_IO(MC_IOC_MAGIC, 9)
++#define MC_IO_EXECUTE		_IOWR(MC_IOC_MAGIC, 10, struct mc_ioctl_execute)
++
++/*
++ * Allocate contiguous memory for a process for later mapping with mmap.
++ * MC_DRV_KMOD_MMAP_WSM	usual operation, pages are registered in
++ *					device structure and freed later.
++ * MC_DRV_KMOD_MMAP_MCI	get Instance of MCI, allocates or mmaps
++ *					the MCI to daemon
++ * MC_DRV_KMOD_MMAP_PERSISTENTWSM	special operation, without
++ *						registration of pages
++ */
++#define MC_IO_MAP_WSM		_IOWR(MC_IOC_MAGIC, 11, struct mc_ioctl_map)
++#define MC_IO_MAP_MCI		_IOWR(MC_IOC_MAGIC, 12, struct mc_ioctl_map)
++#define MC_IO_MAP_PWSM		_IOWR(MC_IOC_MAGIC, 13, struct mc_ioctl_map)
++
++/*
++ * Clean orphaned WSM buffers. Only available to the daemon and should
++ * only be carried out if the TLC crashes or otherwise calls exit() in
++ * an unexpected manner.
++ * The clean is needed together with the lock/unlock mechanism so the daemon
++ * has clear control of the mapped buffers so it can close a Trustlet before
++ * release all the WSM buffers, otherwise the Trustlet would be able to write
++ * to possibly kernel memory areas
++ */
++#define MC_IO_CLEAN_WSM		_IO(MC_IOC_MAGIC, 14)
++
++/*
++ * Get L2 phys address of a buffer handle allocated to the user.
++ * Only available to the daemon.
++ */
++#define MC_IO_RESOLVE_WSM	_IOWR(MC_IOC_MAGIC, 15, \
++					struct mc_ioctl_resolv_wsm)
++
++/*
++ * Get the phys address & length of a allocated contiguous buffer.
++ * Only available to the daemon
++ */
++#define MC_IO_RESOLVE_CONT_WSM	_IOWR(MC_IOC_MAGIC, 16, \
++					struct mc_ioctl_resolv_cont_wsm)
++
++/*
++ * Setup the mem traces when called.
++ * Only available to the daemon
++ */
++#define MC_IO_LOG_SETUP		_IO(MC_IOC_MAGIC, 17)
++
++#endif /* _MC_LINUX_H_ */
+diff --git a/drivers/misc/mobicore/public/version.h b/drivers/misc/mobicore/public/version.h
+new file mode 100644
+index 000000000..591ca3df8
+--- /dev/null
++++ b/drivers/misc/mobicore/public/version.h
+@@ -0,0 +1,36 @@
++/*
++ * <-- Copyright Giesecke & Devrient GmbH 2010-2012 -->
++ * <-- Copyright Trustonic Limited 2013 -->
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ * 3. The name of the author may not be used to endorse or promote
++ *    products derived from this software without specific prior
++ *    written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS
++ * OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
++ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
++ * GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef _MC_DRV_VERSION_H_
++#define _MC_DRV_VERSION_H_
++
++#define MCDRVMODULEAPI_VERSION_MAJOR 1
++#define MCDRVMODULEAPI_VERSION_MINOR 1
++
++#endif /* _MC_DRV_VERSION_H_ */

@@ -1,0 +1,892 @@
+From 952a5d63ec870e5aaf9e8b6d4944fd3ae384142a Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 18:28:24 +0100
+Subject: [PATCH 39/47] drm/exynos: SM-T805 display: 5420 MIC, PSR-triggered
+ FIMD, S6TNMR7 panel
+
+Galaxy Tab S 10.5 LTE (chagall-lte): FIMD1 -> MIC -> DSIM1 (4 lanes,
+896 Mbit/s) -> S6TNMR7 TCON + 2560x1600 AMOLED, following the register
+values sboot T805XXU1CVG2 programs.
+
+- exynos_drm_mic: samsung,exynos5420-mic variant (no DSD mux syscon,
+  vendor 2D output timing hsa+hbp+bs+(hfp+bs), encoder core parameters,
+  optional clocks); Kconfig: also for FIMD+DSI.
+- exynos_drm_fimd: clear the MIC bypass when a 5420 MIC is enabled;
+  samsung,rgb-sw-trigger: RGB timing paced by the panel TE through the
+  per-TE HW trigger (masked on flush, unmasked from the TE irq), VCLK
+  free running.
+- samsung-dsim: samsung,mic: compressed line (MDRESOL/MIC_ON_H/HFP,
+  raw porches as the vendor code), TE irq for these video panels, and the
+  table D-PHY timings (the computed ones assume byte clock = fout/8 and
+  come out half as long at 896 Mbit/s: torn/shifted frames).
+- panel-samsung-s6tnmr7: power/TCON_RDY sequence, mDNIe + TSP TE, display
+  on; no brightness (gamma/AID) yet.
+- chagall-lte DT: ramoops, MIC, FIMD, DSI + panel, PSR TE pinmux.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    |  77 +++++
+ drivers/gpu/drm/bridge/samsung-dsim.c         |  83 ++++-
+ drivers/gpu/drm/exynos/Kconfig                |   2 +-
+ drivers/gpu/drm/exynos/exynos_drm_fimd.c      |  71 ++++-
+ drivers/gpu/drm/exynos/exynos_drm_mic.c       |  75 ++++-
+ drivers/gpu/drm/panel/Kconfig                 |  11 +
+ drivers/gpu/drm/panel/Makefile                |   1 +
+ drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c | 300 ++++++++++++++++++
+ include/drm/bridge/samsung-dsim.h             |   2 +
+ 9 files changed, 608 insertions(+), 14 deletions(-)
+ create mode 100644 drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index c7cce5e52..9bd0a0ed9 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -118,6 +118,15 @@ reserved-memory {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
++		/* same as v1awifi: below lk2nd, survives a warm reboot */
++		ramoops@5f000000 {
++			compatible = "ramoops";
++			reg = <0x5f000000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			pmsg-size = <0x40000>;
++		};
++
+ 		fp_secdma: fp-secdma {
+ 			size = <0x20000>;
+ 			alignment = <0x100000>;
+@@ -244,3 +253,71 @@ wm5102: audio-codec@0 {
+ 		pinctrl-0 = <&codec_irq>;
+ 	};
+ };
++
++/*
++ * Display: FIMD1 -> MIC -> DSIM1 (4 lanes) -> S6TNMR7 TCON + AMOLED.
++ * FIMD runs RGB timing but the PSR TCON only takes a frame on a trigger;
++ * the MIC compresses each 2560 px line to 1280 px for the DSI link.
++ * Values follow what sboot (T805XXU1CVG2) programs.
++ */
++/ {
++	soc {
++		mic: mic@145a0000 {
++			compatible = "samsung,exynos5420-mic";
++			reg = <0x145a0000 0x100>;
++			power-domains = <&disp_pd>;
++		};
++	};
++};
++
++&fimd {
++	pinctrl-names = "default";
++	pinctrl-0 = <&psr_te>;
++	samsung,invert-vclk;
++	samsung,rgb-sw-trigger;
++	/* same FIFO limit as on the SM-P900 (2560x1600 scanout) */
++	samsung,num-windows = <3>;
++	status = "okay";
++};
++
++&sysmmu_fimd1_0 {
++	samsung,read-only-master;
++};
++
++&sysmmu_fimd1_1 {
++	samsung,read-only-master;
++};
++
++&dsi {
++	power-domains = <&disp_pd>;
++	samsung,pll-clock-frequency = <24000000>;
++	/* PLL 448 MHz = 896 Mbit/s per lane (DDR) */
++	samsung,burst-clock-frequency = <448000000>;
++	/*
++	 * The driver derives the escape divider from fout / 8, the real byte
++	 * clock is 2 * fout / 8: 8 MHz here gives divider 7 = 16 MHz escape
++	 * clock, as in sboot.
++	 */
++	samsung,esc-clock-frequency = <8000000>;
++	samsung,mic;
++	status = "okay";
++
++	panel@0 {
++		compatible = "samsung,s6tnmr7";
++		reg = <0>;
++		vdd-supply = <&ldo29_reg>;
++		enable-gpios = <&gpg1 2 GPIO_ACTIVE_HIGH>;
++		ready-gpios = <&gpx3 6 GPIO_ACTIVE_HIGH>;
++		/* TE as interrupt (GPIO_LCD_TE); GPJ4(0) feeds FIMD's HW trigger */
++		te-gpios = <&gpd1 7 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&pinctrl_2 {
++	psr_te: psr-te-pins {
++		samsung,pins = "gpj4-0";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
++	};
++};
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 272e6255c..4095581ba 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -933,6 +933,32 @@ static void samsung_dsim_set_phy_ctrl(struct samsung_dsim *dsi)
+ 	if (driver_data->has_freqband)
+ 		return;
+ 
++	/*
++	 * The cycle counts below assume a byte clock of hs_clock / 8, but the
++	 * PLL output is the DDR bit clock / 2, so they come out half as long
++	 * as needed at the 896 Mbit/s of the SM-T805 link.  Use the timings
++	 * of the vendor kernel / bootloader there.
++	 */
++	if (dsi->mic_path) {
++		samsung_dsim_write(dsi, DSIM_PHYCTRL_REG,
++				   reg_values[PHYCTRL_ULPS_EXIT] |
++				   reg_values[PHYCTRL_VREG_LP] |
++				   reg_values[PHYCTRL_SLEW_UP]);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING_REG,
++				   reg_values[PHYTIMING_LPX] |
++				   reg_values[PHYTIMING_HS_EXIT]);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING1_REG,
++				   reg_values[PHYTIMING_CLK_PREPARE] |
++				   reg_values[PHYTIMING_CLK_ZERO] |
++				   reg_values[PHYTIMING_CLK_POST] |
++				   reg_values[PHYTIMING_CLK_TRAIL]);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING2_REG,
++				   reg_values[PHYTIMING_HS_PREPARE] |
++				   reg_values[PHYTIMING_HS_ZERO] |
++				   reg_values[PHYTIMING_HS_TRAIL]);
++		return;
++	}
++
+ 	phy_mipi_dphy_get_default_config_for_hsclk(dsi->hs_clock,
+ 						   dsi->lanes, &cfg);
+ 
+@@ -1160,6 +1186,50 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
+ 	return 0;
+ }
+ 
++/* Exynos5420 DSIM <- MIC interface (vendor s5p_mipi_dsi_lowlevel.c) */
++#define DSIM_MIC_CTRL_REG		0x88
++#define DSIM_MIC_CTRL_EN		BIT(1)
++#define DSIM_MIC_ON_H_REG		0x90
++#define DSIM_MIC_ON_HFP_REG		0x9c
++
++/*
++ * With the MIC in front the DSIM carries a 2:1 compressed line of bs pixels;
++ * the porches are programmed in (uncompressed) pixels like the vendor kernel
++ * and the bootloader of the SM-T805 do.
++ */
++static void samsung_dsim_set_mic_mode(struct samsung_dsim *dsi)
++{
++	struct drm_display_mode *m = &dsi->mode;
++	unsigned int num_bits_resol = dsi->driver_data->num_bits_resol;
++	unsigned int main_vsa_offset = dsi->driver_data->main_vsa_offset;
++	u32 bs = (m->hdisplay / 4) * 2 + m->hdisplay % 4;
++	u32 hfp = m->hsync_start - m->hdisplay;
++	u32 reg;
++
++	reg = DSIM_CMD_ALLOW(6) | DSIM_STABLE_VFP(1) |
++	      DSIM_MAIN_VBP(m->vtotal - m->vsync_end);
++	samsung_dsim_write(dsi, DSIM_MVPORCH_REG, reg);
++
++	reg = DSIM_MAIN_HFP(hfp) | DSIM_MAIN_HBP(m->htotal - m->hsync_end);
++	samsung_dsim_write(dsi, DSIM_MHPORCH_REG, reg);
++
++	reg = DSIM_MAIN_VSA(m->vsync_end - m->vsync_start, main_vsa_offset) |
++	      DSIM_MAIN_HSA(m->hsync_end - m->hsync_start);
++	samsung_dsim_write(dsi, DSIM_MSYNC_REG, reg);
++
++	reg = DSIM_MAIN_HRESOL(bs, num_bits_resol) |
++	      DSIM_MAIN_VRESOL(m->vdisplay, num_bits_resol);
++	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg);
++
++	reg = readl(dsi->reg_base + DSIM_MIC_CTRL_REG);
++	writel(reg | DSIM_MIC_CTRL_EN, dsi->reg_base + DSIM_MIC_CTRL_REG);
++	writel(bs, dsi->reg_base + DSIM_MIC_ON_H_REG);
++	writel(hfp + bs, dsi->reg_base + DSIM_MIC_ON_HFP_REG);
++
++	dev_dbg(dsi->dev, "LCD size = %dx%d (MIC, %u px compressed line)\n",
++		m->hdisplay, m->vdisplay, bs);
++}
++
+ static void samsung_dsim_set_display_mode(struct samsung_dsim *dsi)
+ {
+ 	struct drm_display_mode *m = &dsi->mode;
+@@ -1167,6 +1237,11 @@ static void samsung_dsim_set_display_mode(struct samsung_dsim *dsi)
+ 	unsigned int main_vsa_offset = dsi->driver_data->main_vsa_offset;
+ 	u32 reg;
+ 
++	if (dsi->mic_path && (dsi->mode_flags & MIPI_DSI_MODE_VIDEO)) {
++		samsung_dsim_set_mic_mode(dsi);
++		return;
++	}
++
+ 	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO) {
+ 		u64 byte_clk = dsi->hs_clock / 8;
+ 		u64 pix_clk = m->clock * 1000;
+@@ -1960,7 +2035,11 @@ static int samsung_dsim_host_attach(struct mipi_dsi_host *host,
+ 	 * If attached panel device is for command mode one, dsi should register
+ 	 * TE interrupt handler.
+ 	 */
+-	if (!(device->mode_flags & MIPI_DSI_MODE_VIDEO)) {
++	/*
++	 * Video mode panels behind the MIC (PSR TCON) also pace the frames
++	 * with their TE signal.
++	 */
++	if (!(device->mode_flags & MIPI_DSI_MODE_VIDEO) || dsi->mic_path) {
+ 		ret = samsung_dsim_register_te_irq(dsi, &device->dev);
+ 		if (ret)
+ 			goto err_remove_bridge;
+@@ -2078,6 +2157,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	dsi->mic_path = of_property_read_bool(node, "samsung,mic");
++
+ 	endpoint = of_graph_get_endpoint_by_regs(node, 1, -1);
+ 	nr_lanes = of_property_count_u32_elems(endpoint, "data-lanes");
+ 	if (nr_lanes > 0 && nr_lanes <= 4) {
+diff --git a/drivers/gpu/drm/exynos/Kconfig b/drivers/gpu/drm/exynos/Kconfig
+index 0d13828e7..23a5e3767 100644
+--- a/drivers/gpu/drm/exynos/Kconfig
++++ b/drivers/gpu/drm/exynos/Kconfig
+@@ -85,7 +85,7 @@ config DRM_EXYNOS_HDMI
+ 
+ config DRM_EXYNOS_MIC
+ 	bool "Mobile Image Compressor"
+-	depends on DRM_EXYNOS5433_DECON
++	depends on DRM_EXYNOS5433_DECON || (DRM_EXYNOS_FIMD && DRM_EXYNOS_DSI)
+ 	help
+ 	  Choose this option if you want to use Exynos MIC for DRM.
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index 14b3fe607..cfe3cabfe 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -187,6 +187,14 @@ struct fimd_context {
+ 	u32				vidout_con;
+ 	u32				i80ifcon;
+ 	bool				i80_if;
++	/*
++	 * RGB (video) interface paced by the panel's TE through the per-TE HW
++	 * trigger (PSR TCON of the SM-T805): window updates mask the trigger,
++	 * the next TE interrupt unmasks it so the frame starts in sync.
++	 */
++	bool				rgb_trigger;
++	/* FIMD -> MIC -> DSIM on Exynos5420: MIC bypass must be cleared */
++	bool				mic_path;
+ 	bool				suspended;
+ 	bool				dp_clk_enabled;
+ 	wait_queue_head_t		wait_vsync_queue;
+@@ -301,6 +309,10 @@ static void fimd_disable_vblank(struct exynos_drm_crtc *crtc)
+ 		return;
+ 
+ 	if (test_and_clear_bit(0, &ctx->irq_flags)) {
++		/* the frame-done interrupt paces the triggers: keep it */
++		if (ctx->rgb_trigger)
++			return;
++
+ 		val = readl(ctx->regs + VIDINTCON0);
+ 
+ 		val &= ~VIDINTCON0_INT_ENABLE;
+@@ -465,7 +477,11 @@ static void fimd_setup_trigger(struct fimd_context *ctx)
+ 
+ 	val &= ~(TRGMODE_ENABLE);
+ 
+-	if (trg_type == I80_HW_TRG) {
++	if (ctx->rgb_trigger) {
++		/* per-TE HW trigger, masked until the next TE interrupt */
++		val &= ~SWTRGCMD_ENABLE;
++		val |= HWTRIGEN_PER_ENABLE | HWTRGEN_ENABLE | HWTRGMASK_ENABLE;
++	} else if (trg_type == I80_HW_TRG) {
+ 		if (ctx->driver_data->has_hw_trigger)
+ 			val |= HWTRGEN_ENABLE | HWTRGMASK_ENABLE;
+ 		if (ctx->driver_data->has_trigger_per_te)
+@@ -555,14 +571,13 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
+ 		return;
+ 	}
+ 
+-	/* TODO: When MIC is enabled for display path, the lcdblk_mic_bypass
+-	 * bit should be cleared.
+-	 */
++	/* MIC in the display path: clear lcdblk_mic_bypass, else set it. */
+ 	if (driver_data->has_mic_bypass && ctx->sysreg &&
+ 	    regmap_update_bits(ctx->sysreg,
+ 				driver_data->lcdblk_offset,
+ 				0x1 << driver_data->lcdblk_mic_bypass_shift,
+-				0x1 << driver_data->lcdblk_mic_bypass_shift)) {
++				(ctx->mic_path ? 0 : 0x1) <<
++					driver_data->lcdblk_mic_bypass_shift)) {
+ 		DRM_DEV_ERROR(ctx->dev,
+ 			      "Failed to update sysreg for bypass mic.\n");
+ 		return;
+@@ -577,6 +592,16 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
+ 
+ 	fimd_setup_trigger(ctx);
+ 
++	if (ctx->rgb_trigger) {
++		/* frame done (front porch) interrupt for vblank events */
++		val = readl(ctx->regs + VIDINTCON0);
++		val |= VIDINTCON0_INT_ENABLE | VIDINTCON0_INT_FRAME;
++		val &= ~(VIDINTCON0_FRAMESEL0_MASK | VIDINTCON0_FRAMESEL1_MASK);
++		val |= VIDINTCON0_FRAMESEL0_FRONTPORCH |
++		       VIDINTCON0_FRAMESEL1_NONE;
++		writel(val, ctx->regs + VIDINTCON0);
++	}
++
+ 	/*
+ 	 * fields of register with prefix '_F' would be updated
+ 	 * at vsync(same as dma start)
+@@ -814,6 +839,19 @@ static void fimd_atomic_begin(struct exynos_drm_crtc *crtc)
+ 		fimd_shadow_protect_win(ctx, i, true);
+ }
+ 
++/* hold the HW trigger while the window registers change (vendor TRIG_MASK) */
++static void fimd_rgb_trigger_mask(struct fimd_context *ctx, bool mask)
++{
++	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
++	u32 reg = readl(timing_base + TRIGCON);
++
++	if (mask)
++		reg |= HWTRGMASK_ENABLE;
++	else
++		reg &= ~HWTRGMASK_ENABLE;
++	writel(reg, timing_base + TRIGCON);
++}
++
+ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
+ {
+ 	struct fimd_context *ctx = crtc->ctx;
+@@ -826,6 +864,9 @@ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
+ 		fimd_shadow_protect_win(ctx, i, false);
+ 
+ 	exynos_crtc_handle_event(crtc);
++
++	if (ctx->rgb_trigger)
++		fimd_rgb_trigger_mask(ctx, true);
+ }
+ 
+ static void fimd_update_plane(struct exynos_drm_crtc *crtc,
+@@ -1023,6 +1064,12 @@ static void fimd_te_handler(struct exynos_drm_crtc *crtc)
+ 	if (!ctx->drm_dev)
+ 		return;
+ 
++	if (ctx->rgb_trigger) {
++		if (!ctx->suspended)
++			fimd_rgb_trigger_mask(ctx, false);
++		return;
++	}
++
+ 	if (trg_type == I80_HW_TRG)
+ 		goto out;
+ 
+@@ -1213,6 +1260,20 @@ static int fimd_probe(struct platform_device *pdev)
+ 		ctx->vidcon1 |= VIDCON1_INV_VDEN;
+ 	if (of_property_read_bool(dev->of_node, "samsung,invert-vclk"))
+ 		ctx->vidcon1 |= VIDCON1_INV_VCLK;
++	if (of_property_read_bool(dev->of_node, "samsung,rgb-sw-trigger")) {
++		ctx->rgb_trigger = true;
++		/* keep VCLK running between triggered frames (MIC/DSIM) */
++		ctx->vidcon0 |= VIDCON0_VLCKFREE;
++		ctx->vidcon1 |= VIDCON1_VCLK_RUN;
++	}
++	{
++		struct device_node *mic;
++
++		mic = of_find_compatible_node(NULL, NULL,
++					      "samsung,exynos5420-mic");
++		ctx->mic_path = mic && of_device_is_available(mic);
++		of_node_put(mic);
++	}
+ 
+ 	i80_if_timings = of_get_child_by_name(dev->of_node, "i80-if-timings");
+ 	if (i80_if_timings) {
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_mic.c b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+index e68c954ec..6be3a0eab 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_mic.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+@@ -14,6 +14,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_graph.h>
++#include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -93,11 +94,39 @@ static const char *const clk_names[] = { "pclk_mic0", "sclk_rgb_vclk_to_mic0" };
+ #define NUM_CLKS		ARRAY_SIZE(clk_names)
+ static DEFINE_MUTEX(mic_mutex);
+ 
++/*
++ * Exynos5420 encoder core parameters (vendor s5p_mic.c): W=2 M=0 S=0x18 B=0,
++ * EB=0x10 EG=0x08 ER=0x08 Y=0x02.
++ */
++#define MIC_EXYNOS5420_CORE_PARA_0	0x02001800
++#define MIC_EXYNOS5420_CORE_PARA_1	0x10080802
++
++struct exynos_mic_data {
++	/* path muxing lives in the DSD_CFG_MUX system register (5433) */
++	bool has_sysreg_mux;
++	/*
++	 * Exynos5420 (FIMD -> MIC -> DSIM, MIC in DISP1BLK_CFG, set up by
++	 * the FIMD driver): the 2D output line is hsa + hbp + bs + (hfp + bs),
++	 * the core needs its algorithm parameters and the clocks are optional
++	 * (MIC has no separate gate in the DISP1 CMU).
++	 */
++	bool exynos5420_timing;
++};
++
++static const struct exynos_mic_data exynos5433_mic_data = {
++	.has_sysreg_mux = true,
++};
++
++static const struct exynos_mic_data exynos5420_mic_data = {
++	.exynos5420_timing = true,
++};
++
+ struct exynos_mic {
+ 	struct device *dev;
+ 	void __iomem *reg;
+ 	struct regmap *sysreg;
+ 	struct clk *clks[NUM_CLKS];
++	const struct exynos_mic_data *data;
+ 
+ 	bool i80_mode;
+ 	struct videomode vm;
+@@ -111,6 +140,9 @@ static void mic_set_path(struct exynos_mic *mic, bool enable)
+ 	int ret;
+ 	unsigned int val;
+ 
++	if (!mic->data->has_sysreg_mux)
++		return;
++
+ 	ret = regmap_read(mic->sysreg, DSD_CFG_MUX, &val);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(mic->dev,
+@@ -193,6 +225,27 @@ static void mic_set_output_timing(struct exynos_mic *mic)
+ 	u32 reg, bs_size_2d;
+ 
+ 	DRM_DEV_DEBUG(mic->dev, "w: %u, h: %u\n", vm.hactive, vm.vactive);
++	if (mic->data->exynos5420_timing) {
++		u32 hfp_2d;
++
++		bs_size_2d = ((vm.hactive >> 2) << 1) + (vm.hactive % 4);
++		hfp_2d = vm.hfront_porch + bs_size_2d;
++
++		reg = MIC_H_PULSE_WIDTH_2D(vm.hsync_len) +
++			MIC_H_PERIOD_PIXEL_2D(vm.hsync_len + vm.hback_porch +
++					      bs_size_2d + hfp_2d);
++		writel(reg, mic->reg + MIC_2D_OUTPUT_TIMING_0);
++
++		reg = MIC_HBP_SIZE_2D(vm.hback_porch) + MIC_HFP_SIZE_2D(hfp_2d);
++		writel(reg, mic->reg + MIC_2D_OUTPUT_TIMING_1);
++		writel(MIC_BS_SIZE_2D(bs_size_2d),
++		       mic->reg + MIC_2D_OUTPUT_TIMING_2);
++
++		writel(MIC_EXYNOS5420_CORE_PARA_0, mic->reg + MIC_CORE_PARA_0);
++		writel(MIC_EXYNOS5420_CORE_PARA_1, mic->reg + MIC_CORE_PARA_1);
++		return;
++	}
++
+ 	bs_size_2d = ((vm.hactive >> 2) << 1) + (vm.vactive % 4);
+ 	reg = MIC_BS_SIZE_2D(bs_size_2d);
+ 	writel(reg, mic->reg + MIC_2D_OUTPUT_TIMING_2);
+@@ -401,16 +454,23 @@ static int exynos_mic_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
+-	mic->sysreg = syscon_regmap_lookup_by_phandle(dev->of_node,
++	mic->data = of_device_get_match_data(dev);
++
++	if (mic->data->has_sysreg_mux) {
++		mic->sysreg = syscon_regmap_lookup_by_phandle(dev->of_node,
+ 							"samsung,disp-syscon");
+-	if (IS_ERR(mic->sysreg)) {
+-		DRM_DEV_ERROR(dev, "mic: Failed to get system register.\n");
+-		ret = PTR_ERR(mic->sysreg);
+-		goto err;
++		if (IS_ERR(mic->sysreg)) {
++			DRM_DEV_ERROR(dev, "mic: Failed to get system register.\n");
++			ret = PTR_ERR(mic->sysreg);
++			goto err;
++		}
+ 	}
+ 
+ 	for (i = 0; i < NUM_CLKS; i++) {
+-		mic->clks[i] = devm_clk_get(dev, clk_names[i]);
++		if (mic->data->exynos5420_timing)
++			mic->clks[i] = devm_clk_get_optional(dev, clk_names[i]);
++		else
++			mic->clks[i] = devm_clk_get(dev, clk_names[i]);
+ 		if (IS_ERR(mic->clks[i])) {
+ 			DRM_DEV_ERROR(dev, "mic: Failed to get clock (%s)\n",
+ 				      clk_names[i]);
+@@ -450,7 +510,8 @@ static void exynos_mic_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id exynos_mic_of_match[] = {
+-	{ .compatible = "samsung,exynos5433-mic" },
++	{ .compatible = "samsung,exynos5433-mic", .data = &exynos5433_mic_data },
++	{ .compatible = "samsung,exynos5420-mic", .data = &exynos5420_mic_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, exynos_mic_of_match);
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 967265ed6..851533c9e 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -774,6 +774,17 @@ config DRM_PANEL_SAMSUNG_LD9040
+ 	depends on BACKLIGHT_CLASS_DEVICE
+ 	select VIDEOMODE_HELPERS
+ 
++config DRM_PANEL_SAMSUNG_S6TNMR7
++	tristate "Samsung S6TNMR7 TCON AMOLED panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y or M here if you want to enable support for the Samsung
++	  S6TNMR7 timing controller driving the 2560x1600 AMOLED panel of
++	  the Galaxy Tab S 10.5 (SM-T800/T805), connected over a 4-lane
++	  MIPI DSI link behind the Exynos5420 MIC.
++
+ config DRM_PANEL_SAMSUNG_S6E3FA7
+ 	tristate "Samsung S6E3FA7 panel driver"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3615a761b..69455371e 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -78,6 +78,7 @@ obj-$(CONFIG_DRM_PANEL_SAMSUNG_LD9040) += panel-samsung-ld9040.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D16D0) += panel-samsung-s6d16d0.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D27A1) += panel-samsung-s6d27a1.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6D7AA0) += panel-samsung-s6d7aa0.o
++obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6TNMR7) += panel-samsung-s6tnmr7.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3FA7) += panel-samsung-s6e3fa7.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3HA2) += panel-samsung-s6e3ha2.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E3HA8) += panel-samsung-s6e3ha8.o
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+new file mode 100644
+index 000000000..916f40195
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung S6TNMR7 timing controller with a 2560x1600 AMOLED panel
++ * (Galaxy Tab S 10.5, SM-T800/T805 "chagall").
++ *
++ * The TCON keeps its own frame memory (panel self refresh); the host feeds
++ * it a MIC-compressed video stream over four DSI lanes.  Sequences from the
++ * vendor driver (drivers/video/backlight/s6tnmr7_mipi_lcd.c, T805XXU1CVG2).
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <drm/drm_print.h>
++
++#define S6TNMR7_ID_REG		0x04
++#define S6TNMR7_ID_LEN		3
++
++struct s6tnmr7 {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct regulator *vdd;		/* VDD_TCON_1V8 (PMIC LDO29) */
++	struct gpio_desc *enable_gpio;	/* LCD_EN */
++	struct gpio_desc *ready_gpio;	/* TCON_RDY, high once the TCON runs */
++	u8 id[S6TNMR7_ID_LEN];
++};
++
++static inline struct s6tnmr7 *to_s6tnmr7(struct drm_panel *panel)
++{
++	return container_of(panel, struct s6tnmr7, panel);
++}
++
++/*
++ * The TCON wants DCS long writes for anything with parameters (the vendor
++ * driver does the same, "use DCS long write until get patch from S.LSI").
++ */
++static void s6tnmr7_write(struct mipi_dsi_multi_context *dsi_ctx,
++			  const u8 *seq, size_t len)
++{
++	struct mipi_dsi_device *dsi = dsi_ctx->dsi;
++	const struct mipi_dsi_host_ops *ops = dsi->host->ops;
++	struct mipi_dsi_msg msg = {
++		.channel = dsi->channel,
++		.type = len == 1 ? MIPI_DSI_DCS_SHORT_WRITE :
++				   MIPI_DSI_DCS_LONG_WRITE,
++		.tx_buf = seq,
++		.tx_len = len,
++	};
++	ssize_t ret;
++
++	if (dsi_ctx->accum_err)
++		return;
++
++	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
++		msg.flags |= MIPI_DSI_MSG_USE_LPM;
++
++	ret = ops->transfer(dsi->host, &msg);
++	if (ret < 0) {
++		dev_err(&dsi->dev, "write %02x (%zu bytes) failed: %zd\n",
++			seq[0], len, ret);
++		dsi_ctx->accum_err = ret;
++	}
++}
++
++#define s6tnmr7_seq(ctx, ...) do {					\
++		static const u8 d[] = { __VA_ARGS__ };			\
++		s6tnmr7_write(ctx, d, ARRAY_SIZE(d));			\
++	} while (0)
++
++static int s6tnmr7_power_on(struct s6tnmr7 *ctx)
++{
++	struct device *dev = &ctx->dsi->dev;
++	int ready, ret;
++
++	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++	usleep_range(10000, 12000);
++
++	ret = regulator_enable(ctx->vdd);
++	if (ret) {
++		dev_err(dev, "failed to enable vdd: %d\n", ret);
++		gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++		return ret;
++	}
++
++	/* vendor: 150 ms, then poll TCON_RDY every 30 ms (up to ~480 ms) */
++	msleep(150);
++	ret = read_poll_timeout(gpiod_get_value_cansleep, ready, ready > 0,
++				30000, 330000, false, ctx->ready_gpio);
++	if (ret)
++		dev_warn(dev, "TCON not ready, continuing\n");
++
++	return 0;
++}
++
++static void s6tnmr7_power_off(struct s6tnmr7 *ctx)
++{
++	regulator_disable(ctx->vdd);
++	usleep_range(5000, 10000);
++	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++	/* the TCON needs a while before it can be powered again */
++	msleep(300);
++}
++
++static int s6tnmr7_prepare(struct drm_panel *panel)
++{
++	struct s6tnmr7 *ctx = to_s6tnmr7(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++	struct device *dev = &ctx->dsi->dev;
++	ssize_t ret;
++
++	ret = s6tnmr7_power_on(ctx);
++	if (ret)
++		return ret;
++
++	usleep_range(5000, 10000);
++
++	ret = mipi_dsi_dcs_read(ctx->dsi, S6TNMR7_ID_REG, ctx->id,
++				S6TNMR7_ID_LEN);
++	if (ret == S6TNMR7_ID_LEN)
++		dev_info(dev, "TCON id %02x %02x %02x\n",
++			 ctx->id[0], ctx->id[1], ctx->id[2]);
++	else
++		dev_warn(dev, "failed to read TCON id: %zd\n", ret);
++
++	/* mDNIe on (545h = 03h) */
++	s6tnmr7_seq(&dsi_ctx, 0xb0, 0x45);
++	s6tnmr7_seq(&dsi_ctx, 0xb6, 0x03);
++	/* TE output for the touch controller */
++	s6tnmr7_seq(&dsi_ctx, 0xb0, 0xc7);
++	s6tnmr7_seq(&dsi_ctx, 0xb1, 0x07, 0x08);
++
++	if (dsi_ctx.accum_err) {
++		s6tnmr7_power_off(ctx);
++		return dsi_ctx.accum_err;
++	}
++
++	return 0;
++}
++
++static int s6tnmr7_enable(struct drm_panel *panel)
++{
++	struct s6tnmr7 *ctx = to_s6tnmr7(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	s6tnmr7_seq(&dsi_ctx, MIPI_DCS_SET_DISPLAY_ON);
++
++	return dsi_ctx.accum_err;
++}
++
++static int s6tnmr7_disable(struct drm_panel *panel)
++{
++	struct s6tnmr7 *ctx = to_s6tnmr7(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	s6tnmr7_seq(&dsi_ctx, MIPI_DCS_SET_DISPLAY_OFF);
++	mipi_dsi_msleep(&dsi_ctx, 160);
++
++	return 0;
++}
++
++static int s6tnmr7_unprepare(struct drm_panel *panel)
++{
++	s6tnmr7_power_off(to_s6tnmr7(panel));
++
++	return 0;
++}
++
++/* FIMD clocked at 266 MHz (sclk_fimd1 from MPLL), ~64 Hz */
++static const struct drm_display_mode s6tnmr7_mode = {
++	.clock = 266000,
++	.hdisplay = 2560,
++	.hsync_start = 2560 + 12,
++	.hsync_end = 2560 + 12 + 4,
++	.htotal = 2560 + 12 + 4 + 4,
++	.vdisplay = 1600,
++	.vsync_start = 1600 + 10,
++	.vsync_end = 1600 + 10 + 1,
++	.vtotal = 1600 + 10 + 1 + 3,
++	.width_mm = 227,
++	.height_mm = 142,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++static int s6tnmr7_get_modes(struct drm_panel *panel,
++			     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &s6tnmr7_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++
++	return 1;
++}
++
++static const struct drm_panel_funcs s6tnmr7_panel_funcs = {
++	.prepare = s6tnmr7_prepare,
++	.enable = s6tnmr7_enable,
++	.disable = s6tnmr7_disable,
++	.unprepare = s6tnmr7_unprepare,
++	.get_modes = s6tnmr7_get_modes,
++};
++
++static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct s6tnmr7 *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct s6tnmr7, panel,
++				   &s6tnmr7_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(ctx->vdd))
++		return dev_err_probe(dev, PTR_ERR(ctx->vdd),
++				     "failed to get vdd regulator\n");
++
++	/* start from a known state: the bootloader leaves the TCON running */
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio),
++				     "failed to get enable gpio\n");
++
++	ctx->ready_gpio = devm_gpiod_get(dev, "ready", GPIOD_IN);
++	if (IS_ERR(ctx->ready_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->ready_gpio),
++				     "failed to get ready gpio\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++			  MIPI_DSI_MODE_VIDEO_NO_HFP |
++			  MIPI_DSI_MODE_VIDEO_NO_HBP |
++			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
++
++	/* the TCON only answers once the DSI link is up */
++	ctx->panel.prepare_prev_first = true;
++
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		dev_err(dev, "failed to attach to DSI host: %d\n", ret);
++		drm_panel_remove(&ctx->panel);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void s6tnmr7_remove(struct mipi_dsi_device *dsi)
++{
++	struct s6tnmr7 *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id s6tnmr7_of_match[] = {
++	{ .compatible = "samsung,s6tnmr7" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s6tnmr7_of_match);
++
++static struct mipi_dsi_driver s6tnmr7_driver = {
++	.probe = s6tnmr7_probe,
++	.remove = s6tnmr7_remove,
++	.driver = {
++		.name = "panel-samsung-s6tnmr7",
++		.of_match_table = s6tnmr7_of_match,
++	},
++};
++module_mipi_dsi_driver(s6tnmr7_driver);
++
++MODULE_DESCRIPTION("Samsung S6TNMR7 TCON / AMOLED panel (Galaxy Tab S 10.5)");
++MODULE_LICENSE("GPL");
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 31d7ed589..9816add5c 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -121,6 +121,8 @@ struct samsung_dsim {
+ 
+ 	bool swap_dn_dp_clk;
+ 	bool swap_dn_dp_data;
++	/* Exynos5420: video stream comes compressed from the MIC */
++	bool mic_path;
+ 	int state;
+ 	struct drm_property *brightness;
+ 	struct completion completed;

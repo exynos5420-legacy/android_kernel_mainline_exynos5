@@ -1,0 +1,518 @@
+From da83b1e2f348440a8dec5f40a3c4db40ee5829b4 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 03:50:31 +0100
+Subject: [PATCH 36/47] misc: add VFS61xx fingerprint sensor driver (secure
+ world mode)
+
+The SM-T805 swipe sensor sits on SPI1, which the MobiCore secure SPI driver
+owns. Power/reset the sensor, enable the SPI1 clocks, pins, CS and PL330
+channels for the secure driver, report data-ready through poll()/read() on
+/dev/vfsspi and hand out the reserved secure DMA buffer (ioctl + mmap).
+Ioctl numbers follow the downstream vfs61xx driver.
+
+ARM: dts: chagall-lte: add the VFS61xx and its secure DMA buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    |  39 ++
+ drivers/misc/Kconfig                          |   8 +
+ drivers/misc/Makefile                         |   1 +
+ drivers/misc/vfs61xx.c                        | 414 ++++++++++++++++++
+ 4 files changed, 462 insertions(+)
+ create mode 100644 drivers/misc/vfs61xx.c
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index 2d711fa7c..3d201a978 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -107,3 +107,42 @@ modem {
+ 		phone-active-gpios = <&gpx2 7 GPIO_ACTIVE_HIGH>;
+ 	};
+ };
++
++/*
++ * VFS61xx swipe fingerprint sensor on SPI1, driven by the MobiCore secure
++ * SPI driver (downstream board-universal5420-sensor.c).
++ */
++/ {
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		fp_secdma: fp-secdma {
++			size = <0x20000>;
++			alignment = <0x100000>;
++			alloc-ranges = <0x20000000 0x60000000>;
++			no-map;
++		};
++	};
++
++	fingerprint {
++		compatible = "validity,vfs61xx-secure";
++		memory-region = <&fp_secdma>;
++		orientation = <1>;
++
++		vdd18-gpios = <&gpy7 5 GPIO_ACTIVE_HIGH>;
++		vdd33-gpios = <&gpy7 4 GPIO_ACTIVE_HIGH>;
++		sleep-gpios = <&gpy7 6 GPIO_ACTIVE_HIGH>;
++		cs-gpios = <&gpa2 5 GPIO_ACTIVE_LOW>;
++		drdy-gpios = <&gpx0 7 GPIO_ACTIVE_HIGH>;
++
++		clocks = <&clock CLK_SPI1>, <&clock CLK_SCLK_SPI1>;
++		clock-names = "spi", "spi_busclk0";
++		dmas = <&pdma1 5>, <&pdma1 4>;
++		dma-names = "tx", "rx";
++
++		pinctrl-names = "active";
++		pinctrl-0 = <&spi1_bus>;
++	};
++};
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index b9c11f673..8c6e1e0d3 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -660,5 +660,13 @@ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
+ source "drivers/misc/keba/Kconfig"
+ source "drivers/misc/amd-sbi/Kconfig"
++config FINGERPRINT_VFS61XX
++	tristate "VFS61xx fingerprint sensor (secure world mode)"
++	depends on OF && GPIOLIB && COMMON_CLK
++	help
++	  Power, reset, clock and data-ready handling for the VFS61xx swipe
++	  sensor of the Samsung Galaxy Tab S, whose SPI bus is owned by the
++	  MobiCore secure world.
++
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index b32a2597d..f4cb481cb 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -75,3 +75,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_FINGERPRINT_VFS61XX)	+= vfs61xx.o
+diff --git a/drivers/misc/vfs61xx.c b/drivers/misc/vfs61xx.c
+new file mode 100644
+index 000000000..890d4c673
+--- /dev/null
++++ b/drivers/misc/vfs61xx.c
+@@ -0,0 +1,414 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Validity/Synaptics VFS61xx swipe fingerprint sensor, secure mode
++ * (Samsung Galaxy Tab S, Exynos5420 with MobiCore).
++ *
++ * The sensor's SPI bus is driven by the secure world (MobiCore secure SPI
++ * driver). Linux powers and resets the sensor, enables the SPI controller
++ * clocks, pins and DMA channels for the secure driver while a capture runs,
++ * reports the data-ready interrupt through poll()/read() and hands out the
++ * reserved secure DMA buffer (physical address via ioctl, mmap).
++ *
++ * The ioctl numbers follow the downstream vfs61xx driver (magic 'k').
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dmaengine.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/uaccess.h>
++
++#define VFSSPI_IOCTL_MAGIC			'k'
++#define VFSSPI_IOCTL_DEVICE_RESET		_IO(VFSSPI_IOCTL_MAGIC, 2)
++#define VFSSPI_IOCTL_SET_CLK			_IOW(VFSSPI_IOCTL_MAGIC, 3, unsigned int)
++#define VFSSPI_IOCTL_REGISTER_DRDY_SIGNAL	_IOW(VFSSPI_IOCTL_MAGIC, 5, unsigned int)
++#define VFSSPI_IOCTL_SET_DRDY_INT		_IOW(VFSSPI_IOCTL_MAGIC, 8, unsigned int)
++#define VFSSPI_IOCTL_DEVICE_SUSPEND		_IO(VFSSPI_IOCTL_MAGIC, 9)
++#define VFSSPI_IOCTL_POWER_ON			_IO(VFSSPI_IOCTL_MAGIC, 13)
++#define VFSSPI_IOCTL_POWER_OFF			_IO(VFSSPI_IOCTL_MAGIC, 14)
++#define VFSSPI_IOCTL_DISABLE_SPI_CLOCK		_IO(VFSSPI_IOCTL_MAGIC, 15)
++#define VFSSPI_IOCTL_SET_SPI_CONFIGURATION	_IO(VFSSPI_IOCTL_MAGIC, 16)
++#define VFSSPI_IOCTL_RESET_SPI_CONFIGURATION	_IO(VFSSPI_IOCTL_MAGIC, 17)
++#define VFSSPI_IOCTL_GET_SENSOR_ORIENT		_IOR(VFSSPI_IOCTL_MAGIC, 18, unsigned int)
++
++struct vfsspi_secbuf {
++	__u32 phys;
++	__u32 size;
++};
++#define VFSSPI_IOCTL_GET_SECBUF	_IOR(VFSSPI_IOCTL_MAGIC, 19, struct vfsspi_secbuf)
++
++#define VFS_MAX_BAUD	15000000
++#define VFS_SLOW_BAUD	4800000
++
++struct vfs61xx {
++	struct device *dev;
++	struct miscdevice misc;
++	struct mutex lock;
++	struct gpio_desc *ldo_18v, *ldo_33v, *sleep, *cs, *drdy;
++	struct clk *clk_spi, *clk_sclk;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pins_active, *pins_idle;
++	struct dma_chan *dma_rx, *dma_tx;
++	int irq;
++	bool irq_enabled, powered, spi_on;
++	bool drdy_pending;
++	wait_queue_head_t wq;
++	phys_addr_t secbuf;
++	size_t secbuf_size;
++	u32 orient;
++	unsigned long rate;
++};
++
++static irqreturn_t vfsspi_drdy_irq(int irq, void *data)
++{
++	struct vfs61xx *vfs = data;
++
++	/* One event per arming, as the downstream driver */
++	disable_irq_nosync(irq);
++	vfs->irq_enabled = false;
++	WRITE_ONCE(vfs->drdy_pending, true);
++	wake_up_interruptible(&vfs->wq);
++	return IRQ_HANDLED;
++}
++
++static void vfsspi_set_irq(struct vfs61xx *vfs, bool on)
++{
++	if (on == vfs->irq_enabled)
++		return;
++	if (on) {
++		WRITE_ONCE(vfs->drdy_pending, false);
++		enable_irq(vfs->irq);
++	} else {
++		disable_irq(vfs->irq);
++	}
++	vfs->irq_enabled = on;
++}
++
++static void vfsspi_power(struct vfs61xx *vfs, bool on)
++{
++	if (on == vfs->powered)
++		return;
++	if (on) {
++		gpiod_set_value_cansleep(vfs->ldo_18v, 1);
++		mdelay(1);
++		gpiod_set_value_cansleep(vfs->ldo_33v, 1);
++	} else {
++		gpiod_set_value_cansleep(vfs->ldo_33v, 0);
++		mdelay(1);
++		gpiod_set_value_cansleep(vfs->ldo_18v, 0);
++		gpiod_set_value_cansleep(vfs->sleep, 0);
++	}
++	vfs->powered = on;
++}
++
++static void vfsspi_reset(struct vfs61xx *vfs)
++{
++	if (gpiod_get_value_cansleep(vfs->sleep)) {
++		gpiod_set_value_cansleep(vfs->sleep, 0);
++		usleep_range(3000, 3100);
++	}
++	gpiod_set_value_cansleep(vfs->sleep, 1);
++	mdelay(1);
++	gpiod_set_value_cansleep(vfs->sleep, 0);
++	usleep_range(5000, 5100);
++}
++
++/* Clocks, pins, CS and DMA channels for the secure SPI driver. */
++static int vfsspi_spi_on(struct vfs61xx *vfs)
++{
++	int ret;
++
++	if (vfs->spi_on)
++		return clk_set_rate(vfs->clk_sclk, vfs->rate * 2);
++	ret = clk_prepare_enable(vfs->clk_spi);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(vfs->clk_sclk);
++	if (ret) {
++		clk_disable_unprepare(vfs->clk_spi);
++		return ret;
++	}
++	clk_set_rate(vfs->clk_sclk, vfs->rate * 2);
++	if (vfs->pins_active)
++		pinctrl_select_state(vfs->pinctrl, vfs->pins_active);
++	gpiod_set_value_cansleep(vfs->cs, 1);	/* active low in DT */
++	vfs->dma_rx = dma_request_chan(vfs->dev, "rx");
++	if (IS_ERR(vfs->dma_rx))
++		vfs->dma_rx = NULL;
++	vfs->dma_tx = dma_request_chan(vfs->dev, "tx");
++	if (IS_ERR(vfs->dma_tx))
++		vfs->dma_tx = NULL;
++	vfs->spi_on = true;
++	return 0;
++}
++
++static void vfsspi_spi_off(struct vfs61xx *vfs)
++{
++	if (!vfs->spi_on)
++		return;
++	if (vfs->dma_rx)
++		dma_release_channel(vfs->dma_rx);
++	if (vfs->dma_tx)
++		dma_release_channel(vfs->dma_tx);
++	vfs->dma_rx = vfs->dma_tx = NULL;
++	gpiod_set_value_cansleep(vfs->cs, 0);
++	if (vfs->pins_idle)
++		pinctrl_select_state(vfs->pinctrl, vfs->pins_idle);
++	clk_disable_unprepare(vfs->clk_sclk);
++	clk_disable_unprepare(vfs->clk_spi);
++	vfs->spi_on = false;
++}
++
++static long vfsspi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct vfs61xx *vfs = container_of(file->private_data, struct vfs61xx, misc);
++	void __user *uarg = (void __user *)arg;
++	unsigned int val;
++	long ret = 0;
++
++	mutex_lock(&vfs->lock);
++	switch (cmd) {
++	case VFSSPI_IOCTL_DEVICE_RESET:
++		vfsspi_reset(vfs);
++		break;
++	case VFSSPI_IOCTL_DEVICE_SUSPEND:
++		gpiod_set_value_cansleep(vfs->sleep, 1);
++		break;
++	case VFSSPI_IOCTL_SET_CLK: {
++		unsigned short clock;
++
++		if (copy_from_user(&clock, uarg, sizeof(clock))) {
++			ret = -EFAULT;
++			break;
++		}
++		if (clock == 0)
++			vfs->rate = VFS_MAX_BAUD;
++		else if (clock == 0xffff)
++			vfs->rate = VFS_SLOW_BAUD;
++		else
++			vfs->rate = min_t(unsigned long, clock * 1000UL, VFS_MAX_BAUD);
++		ret = vfsspi_spi_on(vfs);
++		break;
++	}
++	case VFSSPI_IOCTL_DISABLE_SPI_CLOCK:
++		vfsspi_spi_off(vfs);
++		break;
++	case VFSSPI_IOCTL_SET_SPI_CONFIGURATION:
++	case VFSSPI_IOCTL_RESET_SPI_CONFIGURATION:
++	case VFSSPI_IOCTL_REGISTER_DRDY_SIGNAL:
++		/* handled by SET_CLK/DISABLE_SPI_CLOCK; DRDY is poll() based */
++		break;
++	case VFSSPI_IOCTL_SET_DRDY_INT:
++		if (copy_from_user(&val, uarg, sizeof(val)))
++			ret = -EFAULT;
++		else
++			vfsspi_set_irq(vfs, val);
++		break;
++	case VFSSPI_IOCTL_POWER_ON:
++		vfsspi_power(vfs, true);
++		break;
++	case VFSSPI_IOCTL_POWER_OFF:
++		vfsspi_power(vfs, false);
++		break;
++	case VFSSPI_IOCTL_GET_SENSOR_ORIENT:
++		if (copy_to_user(uarg, &vfs->orient, sizeof(vfs->orient)))
++			ret = -EFAULT;
++		break;
++	case VFSSPI_IOCTL_GET_SECBUF: {
++		struct vfsspi_secbuf sb = { .phys = vfs->secbuf, .size = vfs->secbuf_size };
++
++		if (!vfs->secbuf)
++			ret = -ENODEV;
++		else if (copy_to_user(uarg, &sb, sizeof(sb)))
++			ret = -EFAULT;
++		break;
++	}
++	default:
++		ret = -ENOTTY;
++	}
++	mutex_unlock(&vfs->lock);
++	return ret;
++}
++
++static __poll_t vfsspi_poll(struct file *file, poll_table *wait)
++{
++	struct vfs61xx *vfs = container_of(file->private_data, struct vfs61xx, misc);
++
++	poll_wait(file, &vfs->wq, wait);
++	return READ_ONCE(vfs->drdy_pending) ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static ssize_t vfsspi_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	struct vfs61xx *vfs = container_of(file->private_data, struct vfs61xx, misc);
++	u8 one = 1;
++	int ret;
++
++	if (!count)
++		return 0;
++	if (!READ_ONCE(vfs->drdy_pending)) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(vfs->wq, READ_ONCE(vfs->drdy_pending));
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(vfs->drdy_pending, false);
++	return copy_to_user(buf, &one, 1) ? -EFAULT : 1;
++}
++
++static int vfsspi_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct vfs61xx *vfs = container_of(file->private_data, struct vfs61xx, misc);
++	size_t len = vma->vm_end - vma->vm_start;
++
++	if (!vfs->secbuf || vma->vm_pgoff || len > vfs->secbuf_size)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, vfs->secbuf >> PAGE_SHIFT, len,
++			       vma->vm_page_prot);
++}
++
++static int vfsspi_release(struct inode *inode, struct file *file)
++{
++	struct vfs61xx *vfs = container_of(file->private_data, struct vfs61xx, misc);
++
++	mutex_lock(&vfs->lock);
++	vfsspi_set_irq(vfs, false);
++	vfsspi_spi_off(vfs);
++	vfsspi_power(vfs, false);
++	mutex_unlock(&vfs->lock);
++	return 0;
++}
++
++static const struct file_operations vfsspi_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = vfsspi_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.poll = vfsspi_poll,
++	.read = vfsspi_read,
++	.mmap = vfsspi_mmap,
++	.release = vfsspi_release,
++};
++
++static int vfs61xx_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct reserved_mem *rmem;
++	struct device_node *np;
++	struct vfs61xx *vfs;
++	int ret;
++
++	vfs = devm_kzalloc(dev, sizeof(*vfs), GFP_KERNEL);
++	if (!vfs)
++		return -ENOMEM;
++	vfs->dev = dev;
++	mutex_init(&vfs->lock);
++	init_waitqueue_head(&vfs->wq);
++	vfs->rate = VFS_SLOW_BAUD;
++	of_property_read_u32(dev->of_node, "orientation", &vfs->orient);
++
++	vfs->ldo_18v = devm_gpiod_get(dev, "vdd18", GPIOD_OUT_LOW);
++	if (IS_ERR(vfs->ldo_18v))
++		return dev_err_probe(dev, PTR_ERR(vfs->ldo_18v), "vdd18 gpio\n");
++	vfs->ldo_33v = devm_gpiod_get(dev, "vdd33", GPIOD_OUT_LOW);
++	if (IS_ERR(vfs->ldo_33v))
++		return dev_err_probe(dev, PTR_ERR(vfs->ldo_33v), "vdd33 gpio\n");
++	vfs->sleep = devm_gpiod_get(dev, "sleep", GPIOD_OUT_LOW);
++	if (IS_ERR(vfs->sleep))
++		return dev_err_probe(dev, PTR_ERR(vfs->sleep), "sleep gpio\n");
++	vfs->cs = devm_gpiod_get_optional(dev, "cs", GPIOD_OUT_LOW);
++	if (IS_ERR(vfs->cs))
++		return dev_err_probe(dev, PTR_ERR(vfs->cs), "cs gpio\n");
++	vfs->drdy = devm_gpiod_get(dev, "drdy", GPIOD_IN);
++	if (IS_ERR(vfs->drdy))
++		return dev_err_probe(dev, PTR_ERR(vfs->drdy), "drdy gpio\n");
++
++	vfs->clk_spi = devm_clk_get(dev, "spi");
++	if (IS_ERR(vfs->clk_spi))
++		return dev_err_probe(dev, PTR_ERR(vfs->clk_spi), "spi clock\n");
++	vfs->clk_sclk = devm_clk_get(dev, "spi_busclk0");
++	if (IS_ERR(vfs->clk_sclk))
++		return dev_err_probe(dev, PTR_ERR(vfs->clk_sclk), "spi bus clock\n");
++
++	vfs->pinctrl = devm_pinctrl_get(dev);
++	if (!IS_ERR(vfs->pinctrl)) {
++		vfs->pins_active = pinctrl_lookup_state(vfs->pinctrl, "active");
++		vfs->pins_idle = pinctrl_lookup_state(vfs->pinctrl, "idle");
++		if (IS_ERR(vfs->pins_active))
++			vfs->pins_active = NULL;
++		if (IS_ERR(vfs->pins_idle))
++			vfs->pins_idle = NULL;
++		if (vfs->pins_idle)
++			pinctrl_select_state(vfs->pinctrl, vfs->pins_idle);
++	}
++
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (np) {
++		rmem = of_reserved_mem_lookup(np);
++		of_node_put(np);
++		if (rmem) {
++			vfs->secbuf = rmem->base;
++			vfs->secbuf_size = rmem->size;
++		}
++	}
++	if (!vfs->secbuf)
++		dev_warn(dev, "no secure DMA buffer\n");
++
++	vfs->irq = gpiod_to_irq(vfs->drdy);
++	if (vfs->irq < 0)
++		return dev_err_probe(dev, vfs->irq, "drdy irq\n");
++	ret = devm_request_irq(dev, vfs->irq, vfsspi_drdy_irq,
++			       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN, "vfsspi-drdy", vfs);
++	if (ret)
++		return dev_err_probe(dev, ret, "request drdy irq\n");
++
++	vfs->misc.minor = MISC_DYNAMIC_MINOR;
++	vfs->misc.name = "vfsspi";
++	vfs->misc.fops = &vfsspi_fops;
++	vfs->misc.parent = dev;
++	ret = misc_register(&vfs->misc);
++	if (ret)
++		return dev_err_probe(dev, ret, "misc register\n");
++	platform_set_drvdata(pdev, vfs);
++	dev_info(dev, "VFS61xx, secure buffer %pa+0x%zx\n", &vfs->secbuf, vfs->secbuf_size);
++	return 0;
++}
++
++static void vfs61xx_remove(struct platform_device *pdev)
++{
++	struct vfs61xx *vfs = platform_get_drvdata(pdev);
++
++	misc_deregister(&vfs->misc);
++	vfsspi_spi_off(vfs);
++	vfsspi_power(vfs, false);
++}
++
++static const struct of_device_id vfs61xx_of_match[] = {
++	{ .compatible = "validity,vfs61xx-secure" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vfs61xx_of_match);
++
++static struct platform_driver vfs61xx_driver = {
++	.driver = {
++		.name = "vfs61xx",
++		.of_match_table = vfs61xx_of_match,
++	},
++	.probe = vfs61xx_probe,
++	.remove = vfs61xx_remove,
++};
++module_platform_driver(vfs61xx_driver);
++
++MODULE_DESCRIPTION("VFS61xx fingerprint sensor, secure world mode");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,33 @@
+From 149aebb262732ed18a065677a563b8d62e24d6fc Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 22:52:33 +0100
+Subject: [PATCH 20/47] backlight: lp855x: avoid 100% PWM duty
+
+pwm-samsung programs 100% duty as TCMPB=-1, a constant-high output.
+The LP8556 on SM-P900 then switches the backlight off, so brightness
+255 gives a black screen. Cap the duty just below the period.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/video/backlight/lp855x_bl.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/video/backlight/lp855x_bl.c b/drivers/video/backlight/lp855x_bl.c
+index d191560ce..45fbdac9f 100644
+--- a/drivers/video/backlight/lp855x_bl.c
++++ b/drivers/video/backlight/lp855x_bl.c
+@@ -232,6 +232,13 @@ static int lp855x_pwm_ctrl(struct lp855x *lp, int br, int max_br)
+ 	}
+ 
+ 	state.duty_cycle = div_u64(br * state.period, max_br);
++	/*
++	 * LP855x needs PWM edges: a constant-high input (100% duty, which
++	 * pwm-samsung emits as TCMPB=-1) turns the backlight off. Keep the
++	 * duty just below the period.
++	 */
++	if (state.duty_cycle >= state.period)
++		state.duty_cycle = state.period - div_u64(state.period, 256);
+ 	state.enabled = state.duty_cycle;
+ 
+ 	return pwm_apply_might_sleep(lp->pwm, &state);

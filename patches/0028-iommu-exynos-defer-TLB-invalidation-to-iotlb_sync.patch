@@ -1,0 +1,136 @@
+From bd37f6d81db42040c73b0fb2d08ace8e7481659e Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 23:32:25 +0100
+Subject: [PATCH 28/47] iommu/exynos: defer TLB invalidation to iotlb_sync
+
+exynos_iommu_unmap() invalidated the TLB of every client SysMMU for each
+4 KiB page, each time under IRQ-off spinlocks with a master clock
+enable. Mesa panfrost in renderonly mode imports every graphics buffer
+into exynos-drm, so freeing a full-screen buffer cost tens of thousands
+of invalidations; on the SM-P900 52% of an app's RenderThread time was
+spent in exynos_iommu_unmap.
+
+Record the unmapped range in the iotlb_gather and invalidate once in the
+new .iotlb_sync/.flush_iotlb_all: v3.x SysMMUs invalidate ranges up to
+1 MiB by VPN without blocking (one lock/clock enable per SysMMU), larger
+ranges and v5+ get one blocked flush-all.
+
+Settings RenderThread CPU during scrolling: 1523M -> 586M cycles/5 s,
+app frame time 78 -> 52 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/iommu/exynos-iommu.c | 85 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/exynos-iommu.c b/drivers/iommu/exynos-iommu.c
+index 58ef3fbc1..e12437f40 100644
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -1303,6 +1303,79 @@ static void exynos_iommu_tlb_invalidate_entry(struct exynos_iommu_domain *domain
+ 	spin_unlock_irqrestore(&domain->lock, flags);
+ }
+ 
++static void sysmmu_tlb_flush_all(struct sysmmu_drvdata *data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&data->lock, flags);
++	if (data->active) {
++		clk_enable(data->clk_master);
++		if (sysmmu_block(data)) {
++			__sysmmu_tlb_invalidate(data);
++			sysmmu_unblock(data);
++		}
++		clk_disable(data->clk_master);
++	}
++	spin_unlock_irqrestore(&data->lock, flags);
++}
++
++static void exynos_iommu_flush_iotlb_all(struct iommu_domain *iommu_domain)
++{
++	struct exynos_iommu_domain *domain = to_exynos_domain(iommu_domain);
++	struct sysmmu_drvdata *data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&domain->lock, flags);
++	list_for_each_entry(data, &domain->clients, domain_node)
++		sysmmu_tlb_flush_all(data);
++	spin_unlock_irqrestore(&domain->lock, flags);
++}
++
++/*
++ * v3.x: invalidate a small range by VPN without blocking (the display keeps
++ * scanning out); one lock/clock enable per SysMMU instead of per page.
++ */
++#define EXYNOS_IOMMU_RANGE_INV_MAX	(SZ_1M / SPAGE_SIZE)
++
++static void sysmmu_tlb_invalidate_range_v3(struct sysmmu_drvdata *data,
++					   sysmmu_iova_t start, unsigned int npages)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&data->lock, flags);
++	if (data->active) {
++		clk_enable(data->clk_master);
++		for (i = 0; i < npages; i++)
++			__sysmmu_tlb_invalidate_entry(data, start + i * SPAGE_SIZE, 1);
++		clk_disable(data->clk_master);
++	}
++	spin_unlock_irqrestore(&data->lock, flags);
++}
++
++static void exynos_iommu_iotlb_sync(struct iommu_domain *iommu_domain,
++				    struct iommu_iotlb_gather *gather)
++{
++	struct exynos_iommu_domain *domain = to_exynos_domain(iommu_domain);
++	struct sysmmu_drvdata *data;
++	unsigned long flags, npages;
++
++	if (gather->start > gather->end)
++		return;		/* nothing was unmapped */
++
++	npages = (gather->end - gather->start + SPAGE_SIZE) / SPAGE_SIZE;
++
++	spin_lock_irqsave(&domain->lock, flags);
++	list_for_each_entry(data, &domain->clients, domain_node) {
++		if (data->version < MAKE_MMU_VER(5, 0) &&
++		    npages <= EXYNOS_IOMMU_RANGE_INV_MAX)
++			sysmmu_tlb_invalidate_range_v3(data, gather->start, npages);
++		else
++			sysmmu_tlb_flush_all(data);
++	}
++	spin_unlock_irqrestore(&domain->lock, flags);
++}
++
+ static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
+ 				 unsigned long l_iova, size_t size, size_t count,
+ 				 struct iommu_iotlb_gather *gather)
+@@ -1371,7 +1444,15 @@ static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
+ done:
+ 	spin_unlock_irqrestore(&domain->pgtablelock, flags);
+ 
+-	exynos_iommu_tlb_invalidate_entry(domain, iova, size);
++	/*
++	 * Defer TLB invalidation to iotlb_sync: invalidating every client
++	 * SysMMU per 4 KiB page made freeing a full-screen buffer cost tens
++	 * of thousands of IRQ-off invalidations.
++	 */
++	if (gather)
++		iommu_iotlb_gather_add_range(gather, iova, size);
++	else
++		exynos_iommu_tlb_invalidate_entry(domain, iova, size);
+ 
+ 	return size;
+ err:
+@@ -1497,6 +1578,8 @@ static const struct iommu_ops exynos_iommu_ops = {
+ 		.attach_dev	= exynos_iommu_attach_device,
+ 		.map_pages	= exynos_iommu_map,
+ 		.unmap_pages	= exynos_iommu_unmap,
++		.iotlb_sync	= exynos_iommu_iotlb_sync,
++		.flush_iotlb_all = exynos_iommu_flush_iotlb_all,
+ 		.iova_to_phys	= exynos_iommu_iova_to_phys,
+ 		.free		= exynos_iommu_domain_free,
+ 	}

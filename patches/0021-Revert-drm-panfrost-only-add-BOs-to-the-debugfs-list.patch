@@ -1,0 +1,48 @@
+From 46934e31c4aead3e2f3db5926fb61153574a03a6 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Wed, 2 Dec 2026 22:53:33 +0100
+Subject: [PATCH 21/47] Revert "drm/panfrost: only add BOs to the debugfs list
+ after shmem creation succeeded"
+
+This reverts commit d9f75f6ccc4ebadbe39525286b212c936db008ab.
+---
+ drivers/gpu/drm/panfrost/panfrost_gem.c | 12 ++----------
+ 1 file changed, 2 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gem.c b/drivers/gpu/drm/panfrost/panfrost_gem.c
+index e2b204443..85d6289a6 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_gem.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gem.c
+@@ -296,14 +296,8 @@ struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t
+ 	obj->base.base.funcs = &panfrost_gem_funcs;
+ 	obj->base.map_wc = !pfdev->coherent;
+ 	mutex_init(&obj->label.lock);
+-#ifdef CONFIG_DEBUG_FS
+-	/*
+-	 * Only link the BO into the debugfs list once the shmem helper
+-	 * succeeded: its error paths kfree() the object without calling
+-	 * free_object, which left a dangling list entry (UAF).
+-	 */
+-	INIT_LIST_HEAD(&obj->debugfs.node);
+-#endif
++
++	panfrost_gem_debugfs_bo_add(pfdev, obj);
+ 
+ 	return &obj->base.base;
+ }
+@@ -325,7 +319,6 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
+ 	bo = to_panfrost_bo(&shmem->base);
+ 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
+ 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
+-	panfrost_gem_debugfs_bo_add(dev->dev_private, bo);
+ 
+ 	return bo;
+ }
+@@ -344,7 +337,6 @@ panfrost_gem_prime_import_sg_table(struct drm_device *dev,
+ 
+ 	bo = to_panfrost_bo(obj);
+ 	bo->noexec = true;
+-	panfrost_gem_debugfs_bo_add(dev->dev_private, bo);
+ 
+ 	/*
+ 	 * We assign this generic label because this function cannot

@@ -1,0 +1,42 @@
+From 6820a0f513e9f2efb8b90cc6122bb0a92eb6ddf2 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 00:08:57 +0100
+Subject: [PATCH 22/47] ARM: dts: exynos5420-galaxy-tab-pro: fix BCM4354 UART
+ speed and host-wake
+
+Without max-speed hci_bcm keeps the UART at 115200 baud, too slow for
+A2DP (~70% of SBC packets dropped). 3 Mbaud is not reachable from the
+53.2 MHz UART clock; use 1.5 Mbaud.
+
+host-wake is active high (downstream bcm4339 LPM: IRQF_TRIGGER_HIGH,
+libbt LPM_HOST_WAKE_POLARITY 1). The falling-edge trigger made hci_bcm
+configure the chip for active low; with runtime PM the UART stalled for
+>1 s (HCI timeouts, audio drops on AVRCP volume changes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../arm/boot/dts/samsung/exynos5420-galaxy-tab-pro-common.dtsi | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-pro-common.dtsi b/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-pro-common.dtsi
+index e8e00c9f6..b6855d5b2 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-pro-common.dtsi
++++ b/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-pro-common.dtsi
+@@ -1744,6 +1744,7 @@ &serial_0 {
+ 
+ 	bluetooth {
+ 		compatible = "brcm,bcm4335a0";
++		max-speed = <1500000>;
+ 		pinctrl-0 = <&bt_en &bt_wake &bt_host_wakeup>;
+ 		pinctrl-names = "default";
+ 
+@@ -1751,7 +1752,7 @@ bluetooth {
+ 		device-wakeup-gpios = <&gpx3 2 GPIO_ACTIVE_HIGH>;
+ 
+ 		interrupt-parent = <&gpx2>;
+-		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
++		interrupts = <1 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "host-wakeup";
+ 
+ 		clocks = <&max77802 MAX77802_CLK_32K_CP>;

@@ -1,0 +1,32 @@
+From 1e2d3bbdc7657a9e9fd6334ce74ce00e622b04e2 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 21:48:26 +0100
+Subject: [PATCH 45/47] ARM: dts: exynos5420-galaxy-tab: S2MPS11 interrupt on
+ GPX3(0)
+
+The PMIC IRQ is IRQ_EINT(24) = GPX3(0) in the vendor kernel and the
+s2mps11_irq pinctrl already muxes gpx3-0, but the node used GPX3(2):
+on the SM-T805 that line sits active, ~1300 spurious level IRQs per
+second (13% CPU in irq/137-s2mps11, battery drain).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-common.dtsi | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-common.dtsi b/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-common.dtsi
+index 246040967..e23655db6 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-common.dtsi
++++ b/arch/arm/boot/dts/samsung/exynos5420-galaxy-tab-common.dtsi
+@@ -122,8 +122,9 @@ pmic@66 {
+ 		compatible = "samsung,s2mps11-pmic";
+ 		reg = <0x66>;
+ 
++		/* IRQ_EINT(24) = GPX3(0), as muxed by s2mps11_irq */
+ 		interrupt-parent = <&gpx3>;
+-		interrupts = <2 IRQ_TYPE_LEVEL_LOW>;
++		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&s2mps11_irq>;
+ 

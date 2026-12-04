@@ -1,0 +1,147 @@
+From ce9f95998cbb362ced45bb51a7a463a0f2d0e8a7 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 19:08:47 +0100
+Subject: [PATCH 43/47] chagall-lte: reserve sboot log buffers; s6tnmr7: dim
+ default, no mDNIe
+
+- DT: no-map reservation for 0x26000000-0x2643ffff (sec_log, sec_tima_log,
+  sec_avc_log from the sboot cmdline). The TIMA trustlet keeps logging to
+  0x26202000 (magic 0xaabbccdd there): as kernel RAM this corrupted slab
+  objects (dentries, proc inodes, page cache) 50-200 s after boot.
+- panel: default brightness 10 (no flash at boot), mDNIe left off
+  (enabling it without the scenario tables tints black), max return
+  packet size per read, keep the running TCON from sboot on the first
+  prepare and log the computed dimming tables.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    | 12 +++++
+ .../drm/panel/panel-samsung-s6tnmr7-main.c    | 52 +++++++++++++++----
+ 2 files changed, 55 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index 78007b8e5..03d68a596 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -118,6 +118,18 @@ reserved-memory {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
++		/*
++		 * sboot's log buffers (cmdline sec_log=0x200000@0x26000000,
++		 * sec_tima_log=0x200000@0x26202000, sec_avc_log=0x40000@
++		 * 0x26404000): the TIMA trustlet in the secure world keeps
++		 * writing its log there, so it must not be kernel memory
++		 * (slab corruption with "drTima" text otherwise).
++		 */
++		sec-log@26000000 {
++			reg = <0x26000000 0x440000>;
++			no-map;
++		};
++
+ 		/* same as v1awifi: below lk2nd, survives a warm reboot */
+ 		ramoops@5f000000 {
+ 			compatible = "ramoops";
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+index 30216c76e..ed1d69293 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+@@ -52,7 +52,8 @@
+ #define AID_PARAM_SIZE		3
+ 
+ #define MAX_BRIGHTNESS		255
+-#define DEFAULT_BRIGHTNESS	135
++/* dim until userspace takes over: no flash at boot */
++#define DEFAULT_BRIGHTNESS	10
+ #define LINEAR_MIN_GAMMA	30
+ 
+ /* luminance (nit) of every IBRIGHTNESS_* level */
+@@ -325,6 +326,7 @@ static void s6tnmr7_init_dimming(struct s6tnmr7 *ctx)
+ 		}
+ 	}
+ 
++	dev_info(dev, "MTP %*ph\n", LDI_MTP_LEN, mtp);
+ 	ret = s6tnmr7_init_gamma_table(ctx, mtp);
+ 	if (ret) {
+ 		dev_err(dev, "failed to compute gamma tables: %d\n", ret);
+@@ -357,6 +359,13 @@ static void s6tnmr7_init_dimming(struct s6tnmr7 *ctx)
+ 
+ 	s6tnmr7_init_gamma_level(ctx);
+ 	ctx->dimming_ready = true;
++	dev_info(dev, "gamma[%u] %*ph\n", ctx->gamma_level[DEFAULT_BRIGHTNESS],
++		 GAMMA_PARAM_SIZE,
++		 ctx->gamma_table[ctx->gamma_level[DEFAULT_BRIGHTNESS]]);
++	for (c = 0; c < IBRIGHTNESS_MAX; c++)
++		dev_info(dev, "gamma[%u nit] %*ph aor %*ph\n", dim_table[c],
++			 GAMMA_PARAM_SIZE - 1, &ctx->gamma_table[c][1],
++			 AID_PARAM_SIZE - 1, &ctx->aor[c][1]);
+ 	dev_info(dev, "smart dimming tables ready\n");
+ }
+ 
+@@ -451,9 +460,28 @@ static int s6tnmr7_prepare(struct drm_panel *panel)
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret;
+ 
+-	ret = s6tnmr7_power_on(ctx);
+-	if (ret)
+-		return ret;
++	/*
++	 * First prepare after boot: sboot left the TCON running with its own
++	 * dimming setup.  Log it for comparison with the computed tables.
++	 */
++	if (!ctx->dimming_ready &&
++	    gpiod_get_value_cansleep(ctx->enable_gpio) &&
++	    gpiod_get_value_cansleep(ctx->ready_gpio) > 0) {
++		u8 g[GAMMA_PARAM_SIZE - 1], a[AID_PARAM_SIZE - 1];
++
++		if (!s6tnmr7_read(ctx, LDI_GAMMA_REG, g, sizeof(g)))
++			dev_info(dev, "sboot gamma %*ph\n", (int)sizeof(g), g);
++		if (!s6tnmr7_read(ctx, 0x85, a, sizeof(a)))
++			dev_info(dev, "sboot aor %*ph\n", (int)sizeof(a), a);
++		/* take over the reference for the running supply */
++		ret = regulator_enable(ctx->vdd);
++		if (ret)
++			return ret;
++	} else {
++		ret = s6tnmr7_power_on(ctx);
++		if (ret)
++			return ret;
++	}
+ 
+ 	usleep_range(5000, 10000);
+ 
+@@ -473,9 +501,10 @@ static int s6tnmr7_prepare(struct drm_panel *panel)
+ 	ctx->prepared = true;
+ 	mutex_unlock(&ctx->lock);
+ 
+-	/* mDNIe on (545h = 03h) */
+-	s6tnmr7_seq(&dsi_ctx, 0xb0, 0x45);
+-	s6tnmr7_seq(&dsi_ctx, 0xb6, 0x03);
++	/*
++	 * mDNIe stays off: enabling it (545h = 03h) without the vendor
++	 * scenario tables lifts black to blue.
++	 */
+ 	/* TE output for the touch controller */
+ 	s6tnmr7_seq(&dsi_ctx, 0xb0, 0xc7);
+ 	s6tnmr7_seq(&dsi_ctx, 0xb1, 0x07, 0x08);
+@@ -609,12 +638,17 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vdd),
+ 				     "failed to get vdd regulator\n");
+ 
+-	/* start from a known state: the bootloader leaves the TCON running */
+-	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	/* the bootloader leaves the TCON running: keep it for the first prepare */
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
+ 	if (IS_ERR(ctx->enable_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio),
+ 				     "failed to get enable gpio\n");
+ 
++	ret = gpiod_direction_output(ctx->enable_gpio,
++				     gpiod_get_value_cansleep(ctx->enable_gpio));
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set enable gpio\n");
++
+ 	ctx->ready_gpio = devm_gpiod_get(dev, "ready", GPIOD_IN);
+ 	if (IS_ERR(ctx->ready_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->ready_gpio),

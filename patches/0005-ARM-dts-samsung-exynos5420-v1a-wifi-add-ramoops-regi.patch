@@ -1,0 +1,43 @@
+From 59ca2ebcf6eb811f7c1efbb1f3100a144ad26413 Mon Sep 17 00:00:00 2001
+From: J0SH1X <aljoshua.hell@gmail.com>
+Date: Tue, 1 Dec 2026 12:17:01 +0100
+Subject: [PATCH 05/47] ARM: dts: samsung: exynos5420-v1a-wifi: add ramoops
+ region
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../boot/dts/samsung/exynos5420-v1a-wifi.dts  | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+index 20fd668f7..b24e067e1 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-v1a-wifi.dts
+@@ -21,6 +21,26 @@ memory@20000000 {
+ 		reg = <0x20000000 0xbfa00000>;
+ 	};
+ 
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/*
++		 * Below lk2nd (0x60000000, 16 MiB) and its fastboot scratch
++		 * (0x30000000-0x4fffffff), away from sboot's logs at 0x26000000:
++		 * survives a warm reboot so the next boot can read the previous
++		 * log from /sys/fs/pstore.
++		 */
++		ramoops@5f000000 {
++			compatible = "ramoops";
++			reg = <0x5f000000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			pmsg-size = <0x40000>;
++		};
++	};
++
+ 	i2c_backlight: i2c-24 {
+ 		compatible = "i2c-gpio";
+ 		pinctrl-names = "default";

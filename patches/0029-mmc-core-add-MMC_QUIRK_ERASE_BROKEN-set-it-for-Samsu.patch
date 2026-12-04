@@ -1,0 +1,72 @@
+From 1c4f2a47c77bae7fa43300a16bce99fd6dcb7adc Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Thu, 3 Dec 2026 23:32:25 +0100
+Subject: [PATCH 29/47] mmc: core: add MMC_QUIRK_ERASE_BROKEN, set it for
+ Samsung BWBC3R
+
+On the Samsung BWBC3R eMMC (SM-P900), data written to recently discarded
+blocks can read back as the card's firmware overlay after a reboot,
+even after fsync and a power-off notification: a 64 MiB fsynced pattern
+showed 5 bad blocks on a discarded range and 0 on undiscarded ranges.
+With Android's periodic fstrim this produced recurring ext4 directory
+corruption and errors=panic boot loops.
+
+Add a quirk that makes mmc_card_can_erase() false, so no discard/trim/
+erase is ever issued, and apply it to BWBC3R.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ drivers/mmc/core/core.c   |  3 ++-
+ drivers/mmc/core/quirks.h | 11 +++++++++++
+ include/linux/mmc/card.h  |  1 +
+ 3 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+index 860378bea..46266cb4c 100644
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -1861,7 +1861,8 @@ EXPORT_SYMBOL(mmc_erase);
+ 
+ bool mmc_card_can_erase(struct mmc_card *card)
+ {
+-	return (card->csd.cmdclass & CCC_ERASE && card->erase_size);
++	return (card->csd.cmdclass & CCC_ERASE && card->erase_size) &&
++	       !(card->quirks & MMC_QUIRK_ERASE_BROKEN);
+ }
+ EXPORT_SYMBOL(mmc_card_can_erase);
+ 
+diff --git a/drivers/mmc/core/quirks.h b/drivers/mmc/core/quirks.h
+index 6f727b4a6..2cec08c8c 100644
+--- a/drivers/mmc/core/quirks.h
++++ b/drivers/mmc/core/quirks.h
+@@ -107,6 +107,17 @@ static const struct mmc_fixup __maybe_unused mmc_blk_fixups[] = {
+ 	MMC_FIXUP("008GE0", CID_MANFID_TOSHIBA, CID_OEMID_ANY, add_quirk_mmc,
+ 		  MMC_QUIRK_LONG_READ_TIME),
+ 
++	/*
++	 * Samsung BWBC3R (SM-P900): data written to recently discarded
++	 * blocks is partly lost across a reboot even after fsync and a
++	 * power-off notification; the lost blocks read back as the card's
++	 * firmware overlay. A 64 MiB fsynced pattern lost 5 blocks on a
++	 * discarded range and 0 on undiscarded ranges. fstrim then caused
++	 * recurring ext4 directory corruption. Never discard on this part.
++	 */
++	MMC_FIXUP("BWBC3R", CID_MANFID_SAMSUNG, CID_OEMID_ANY, add_quirk_mmc,
++		  MMC_QUIRK_ERASE_BROKEN),
++
+ 	/*
+ 	 * On these Samsung MoviNAND parts, performing secure erase or
+ 	 * secure trim can result in unrecoverable corruption due to a
+diff --git a/include/linux/mmc/card.h b/include/linux/mmc/card.h
+index 8151f2240..beb2c2f99 100644
+--- a/include/linux/mmc/card.h
++++ b/include/linux/mmc/card.h
+@@ -332,6 +332,7 @@ struct mmc_card {
+ #define MMC_QUIRK_NO_UHS_DDR50_TUNING	(1<<18) /* Disable DDR50 tuning */
+ #define MMC_QUIRK_BROKEN_MDT    (1<<19) /* Wrong manufacturing year */
+ #define MMC_QUIRK_FIXED_SECURE_ERASE_TRIM_TIME	(1<<20) /* Secure erase/trim time is fixed regardless of size */
++#define MMC_QUIRK_ERASE_BROKEN	(1<<21)		/* Never discard/trim/erase: writes to discarded blocks get lost */
+ 
+ 	bool			written_flag;	/* Indicates eMMC has been written since power on */
+ 	bool			reenable_cmdq;	/* Re-enable Command Queue */

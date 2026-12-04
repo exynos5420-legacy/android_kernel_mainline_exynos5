@@ -1,0 +1,83 @@
+From 1c61b94b56d152394e20c0dcf4d43318d5755786 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 19:21:01 +0100
+Subject: [PATCH 44/47] drm/panel: s6tnmr7: always power-cycle the TCON,
+ backlight named "panel"
+
+Taking over the TCON as sboot left it keeps sboot colour setup and
+shows blue-tinted black at low luminance; start from a power cycle on
+the first prepare too. Register the backlight as "panel" so userspace
+permissions do not depend on the DSI device name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2K4en4uRNmuD1f6yvW
+---
+ .../drm/panel/panel-samsung-s6tnmr7-main.c    | 39 +++++--------------
+ 1 file changed, 9 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+index ed1d69293..6690a4d9d 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7-main.c
+@@ -460,28 +460,9 @@ static int s6tnmr7_prepare(struct drm_panel *panel)
+ 	struct device *dev = &ctx->dsi->dev;
+ 	int ret;
+ 
+-	/*
+-	 * First prepare after boot: sboot left the TCON running with its own
+-	 * dimming setup.  Log it for comparison with the computed tables.
+-	 */
+-	if (!ctx->dimming_ready &&
+-	    gpiod_get_value_cansleep(ctx->enable_gpio) &&
+-	    gpiod_get_value_cansleep(ctx->ready_gpio) > 0) {
+-		u8 g[GAMMA_PARAM_SIZE - 1], a[AID_PARAM_SIZE - 1];
+-
+-		if (!s6tnmr7_read(ctx, LDI_GAMMA_REG, g, sizeof(g)))
+-			dev_info(dev, "sboot gamma %*ph\n", (int)sizeof(g), g);
+-		if (!s6tnmr7_read(ctx, 0x85, a, sizeof(a)))
+-			dev_info(dev, "sboot aor %*ph\n", (int)sizeof(a), a);
+-		/* take over the reference for the running supply */
+-		ret = regulator_enable(ctx->vdd);
+-		if (ret)
+-			return ret;
+-	} else {
+-		ret = s6tnmr7_power_on(ctx);
+-		if (ret)
+-			return ret;
+-	}
++	ret = s6tnmr7_power_on(ctx);
++	if (ret)
++		return ret;
+ 
+ 	usleep_range(5000, 10000);
+ 
+@@ -638,23 +619,21 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vdd),
+ 				     "failed to get vdd regulator\n");
+ 
+-	/* the bootloader leaves the TCON running: keep it for the first prepare */
+-	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
++	/*
++	 * Power-cycle the TCON on the first prepare: sboot leaves it with its
++	 * own colour setup (blue-tinted black at low luminance).
++	 */
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+ 	if (IS_ERR(ctx->enable_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio),
+ 				     "failed to get enable gpio\n");
+ 
+-	ret = gpiod_direction_output(ctx->enable_gpio,
+-				     gpiod_get_value_cansleep(ctx->enable_gpio));
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to set enable gpio\n");
+-
+ 	ctx->ready_gpio = devm_gpiod_get(dev, "ready", GPIOD_IN);
+ 	if (IS_ERR(ctx->ready_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->ready_gpio),
+ 				     "failed to get ready gpio\n");
+ 
+-	ctx->bl = devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
++	ctx->bl = devm_backlight_device_register(dev, "panel", dev, ctx,
+ 						 &s6tnmr7_bl_ops, &props);
+ 	if (IS_ERR(ctx->bl))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->bl),

@@ -1,0 +1,379 @@
+From 60853203a42068bcdf53c646ae22502cda73afe0 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Fri, 4 Dec 2026 03:45:06 +0100
+Subject: [PATCH 35/47] net: usb: add Intel XMM7160 baseband power and HSIC
+ link driver
+
+Power sequencing (PHONE_ON, CP_PMU_RST, RESET_REQ_N, PDA_ACTIVE) and HSIC
+re-enumeration handling (host-wake driven PHY off/on, ACTIVE_STATE) for the
+XMM7160 of the Galaxy Tab S 10.5 LTE, exposed as a WWAN rfkill. Modelled on
+the XMM6260 driver posted by Svyatoslav Ryhel (lore
+20260511135703.62470-1-clamor95@gmail.com) and the downstream modem_v2
+sequences. The boot ROM is driven from userspace through usbfs; the main
+firmware binds to cdc_acm and cdc_ncm.
+
+ARM: dts: chagall-lte: describe the XMM7160 on HSIC0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERsQ2Je5RVmhcHCqvNBGNS
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    |  21 ++
+ drivers/net/usb/Kconfig                       |   8 +
+ drivers/net/usb/Makefile                      |   1 +
+ drivers/net/usb/baseband-xmm7160.c            | 292 ++++++++++++++++++
+ 4 files changed, 322 insertions(+)
+ create mode 100644 drivers/net/usb/baseband-xmm7160.c
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index be829f46c..2d711fa7c 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -86,3 +86,24 @@ &mmc_0 {
+ &mmc_1 {
+ 	fifo-mode;
+ };
++
++/*
++ * Intel XMM7160 LTE modem on HSIC0 of the EHCI host (downstream
++ * board-xmm6360-modems.c / gpio-chagall-3g-rev00.h).
++ */
++/ {
++	modem {
++		compatible = "intel,xmm7160";
++		phys = <&usb2_phy 2>;
++		phy-names = "hsic";
++
++		cp-on-gpios = <&gpg1 4 GPIO_ACTIVE_HIGH>;
++		cp-reset-gpios = <&gpg0 4 GPIO_ACTIVE_HIGH>;
++		reset-req-gpios = <&gpj4 1 GPIO_ACTIVE_HIGH>;
++		pda-active-gpios = <&gpd1 2 GPIO_ACTIVE_HIGH>;
++		link-active-gpios = <&gpg1 7 GPIO_ACTIVE_HIGH>;
++		slave-wake-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;
++		host-wake-gpios = <&gpx1 2 GPIO_ACTIVE_HIGH>;
++		phone-active-gpios = <&gpx2 7 GPIO_ACTIVE_HIGH>;
++	};
++};
+diff --git a/drivers/net/usb/Kconfig b/drivers/net/usb/Kconfig
+index da0f6a138..ba074243d 100644
+--- a/drivers/net/usb/Kconfig
++++ b/drivers/net/usb/Kconfig
+@@ -641,4 +641,12 @@ config USB_RTL8153_ECM
+ 	  CONFIG_USB_RTL8152 is not set, or the RTL8153 device is not
+ 	  supported by r8152 driver.
+ 
++config USB_NET_XMM7160
++	tristate "Intel XMM7160 baseband power and HSIC link control"
++	depends on GPIOLIB && OF && RFKILL && GENERIC_PHY
++	help
++	  Powers the Intel XMM7160 LTE modem of the Samsung Galaxy Tab S
++	  (SM-T805) and handles its HSIC re-enumerations. The modem's USB
++	  functions bind to cdc_acm and cdc_ncm; userspace boots it via usbfs.
++
+ endif # USB_NET_DRIVERS
+diff --git a/drivers/net/usb/Makefile b/drivers/net/usb/Makefile
+index 4964f7b32..8340c580f 100644
+--- a/drivers/net/usb/Makefile
++++ b/drivers/net/usb/Makefile
+@@ -42,3 +42,4 @@ obj-$(CONFIG_USB_NET_CDC_MBIM)	+= cdc_mbim.o
+ obj-$(CONFIG_USB_NET_CH9200)	+= ch9200.o
+ obj-$(CONFIG_USB_NET_AQC111)	+= aqc111.o
+ obj-$(CONFIG_USB_RTL8153_ECM)	+= r8153_ecm.o
++obj-$(CONFIG_USB_NET_XMM7160)	+= baseband-xmm7160.o
+diff --git a/drivers/net/usb/baseband-xmm7160.c b/drivers/net/usb/baseband-xmm7160.c
+new file mode 100644
+index 000000000..72705f14a
+--- /dev/null
++++ b/drivers/net/usb/baseband-xmm7160.c
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Intel XMM7160 (Samsung Galaxy Tab S SM-T805) baseband power and HSIC
++ * link control.
++ *
++ * Based on the Infineon XMM6260 driver by Svyatoslav Ryhel
++ * <clamor95@gmail.com> (lore 20260511135703.62470-1) and the power and
++ * link sequences of the downstream Samsung modem_v2 driver.
++ *
++ * The driver only powers the modem and drives the HSIC PHY through the
++ * modem's re-enumerations (boot ROM -> PSI/EBL -> main firmware). The USB
++ * functions are handled by usbfs (boot) and the cdc_acm / cdc_ncm class
++ * drivers (main firmware). Power is exposed as a WWAN rfkill switch.
++ */
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/rfkill.h>
++#include <linux/usb.h>
++#include <linux/workqueue.h>
++
++#define XMM_VID_INTEL		0x8087
++
++struct xmm7160 {
++	struct device *dev;
++	struct rfkill *rfkill;
++	struct phy *hsic_phy;
++	struct regulator *vbat;
++	struct gpio_desc *cp_on;		/* PHONE_ON */
++	struct gpio_desc *cp_reset;		/* CP_PMU_RST */
++	struct gpio_desc *reset_req;		/* RESET_REQ_N */
++	struct gpio_desc *pda_active;		/* PDA_ACTIVE */
++	struct gpio_desc *link_active;		/* ACTIVE_STATE (AP -> CP) */
++	struct gpio_desc *host_wake;		/* IPC_HOST_WAKEUP (CP -> AP) */
++	struct gpio_desc *slave_wake;		/* IPC_SLAVE_WAKEUP (AP -> CP) */
++	struct gpio_desc *phone_active;		/* PHONE_ACTIVE (CP -> AP) */
++	struct work_struct link_work;
++	struct notifier_block usb_nb;
++	struct mutex lock;
++	bool powered;
++	bool phy_on;
++};
++
++static void xmm_phy(struct xmm7160 *xmm, bool on)
++{
++	if (xmm->phy_on == on)
++		return;
++	if (on)
++		phy_power_on(xmm->hsic_phy);
++	else
++		phy_power_off(xmm->hsic_phy);
++	xmm->phy_on = on;
++}
++
++static void xmm_power_on(struct xmm7160 *xmm)
++{
++	int ret;
++
++	ret = regulator_enable(xmm->vbat);
++	if (ret)
++		dev_err(xmm->dev, "vbat enable failed: %d\n", ret);
++
++	gpiod_set_value_cansleep(xmm->reset_req, 0);
++	gpiod_set_value_cansleep(xmm->cp_on, 0);
++	gpiod_set_value_cansleep(xmm->cp_reset, 0);
++	msleep(100);
++	gpiod_set_value_cansleep(xmm->cp_reset, 1);
++	msleep(50);
++	gpiod_set_value_cansleep(xmm->reset_req, 1);
++
++	gpiod_set_value_cansleep(xmm->cp_on, 1);
++	udelay(60);
++	gpiod_set_value_cansleep(xmm->cp_on, 0);
++	msleep(20);
++	gpiod_set_value_cansleep(xmm->pda_active, 1);
++
++	/* Boot ROM enumerates on HSIC right away */
++	gpiod_set_value_cansleep(xmm->link_active, 1);
++	xmm_phy(xmm, true);
++	xmm->powered = true;
++	dev_info(xmm->dev, "powered on\n");
++}
++
++static void xmm_power_off(struct xmm7160 *xmm)
++{
++	xmm_phy(xmm, false);
++	gpiod_set_value_cansleep(xmm->link_active, 0);
++	gpiod_set_value_cansleep(xmm->slave_wake, 0);
++	gpiod_set_value_cansleep(xmm->pda_active, 0);
++	gpiod_set_value_cansleep(xmm->cp_on, 0);
++	gpiod_set_value_cansleep(xmm->cp_reset, 0);
++	gpiod_set_value_cansleep(xmm->reset_req, 0);
++	if (xmm->powered)
++		regulator_disable(xmm->vbat);
++	xmm->powered = false;
++	dev_info(xmm->dev, "powered off\n");
++}
++
++static int xmm_set_block(void *data, bool blocked)
++{
++	struct xmm7160 *xmm = data;
++
++	mutex_lock(&xmm->lock);
++	if (blocked && xmm->powered)
++		xmm_power_off(xmm);
++	else if (!blocked && !xmm->powered)
++		xmm_power_on(xmm);
++	mutex_unlock(&xmm->lock);
++	return 0;
++}
++
++static const struct rfkill_ops xmm_rfkill_ops = {
++	.set_block = xmm_set_block,
++};
++
++/*
++ * When the CP switches USB stacks (PSI, EBL, main firmware) it drops
++ * HOST_WAKEUP; the AP disconnects HSIC and deasserts ACTIVE_STATE, waits for
++ * HOST_WAKEUP to rise and reconnects (stock cbd "EHCI off-on for
++ * re-enumeration").
++ */
++static void xmm_link_work(struct work_struct *work)
++{
++	struct xmm7160 *xmm = container_of(work, struct xmm7160, link_work);
++	int wake;
++
++	mutex_lock(&xmm->lock);
++	if (!xmm->powered)
++		goto out;
++	wake = gpiod_get_value_cansleep(xmm->host_wake);
++	if (!wake && xmm->phy_on) {
++		dev_dbg(xmm->dev, "CP requests re-enumeration\n");
++		xmm_phy(xmm, false);
++		gpiod_set_value_cansleep(xmm->link_active, 0);
++	} else if (wake && !xmm->phy_on) {
++		xmm_phy(xmm, true);
++		gpiod_set_value_cansleep(xmm->link_active, 1);
++		dev_dbg(xmm->dev, "HSIC reconnected\n");
++	}
++out:
++	mutex_unlock(&xmm->lock);
++}
++
++static irqreturn_t xmm_host_wake_irq(int irq, void *data)
++{
++	struct xmm7160 *xmm = data;
++
++	schedule_work(&xmm->link_work);
++	return IRQ_HANDLED;
++}
++
++/* Keep the modem's USB functions out of autosuspend: no L2 handshake yet. */
++static int xmm_usb_notify(struct notifier_block *nb, unsigned long action,
++			  void *data)
++{
++	struct usb_device *udev = data;
++
++	if (action == USB_DEVICE_ADD &&
++	    le16_to_cpu(udev->descriptor.idVendor) == XMM_VID_INTEL) {
++		usb_disable_autosuspend(udev);
++		dev_info(&udev->dev, "XMM7160 %04x enumerated\n",
++			 le16_to_cpu(udev->descriptor.idProduct));
++	}
++	return NOTIFY_OK;
++}
++
++static int xmm7160_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct xmm7160 *xmm;
++	int irq, ret;
++
++	xmm = devm_kzalloc(dev, sizeof(*xmm), GFP_KERNEL);
++	if (!xmm)
++		return -ENOMEM;
++	xmm->dev = dev;
++	mutex_init(&xmm->lock);
++	INIT_WORK(&xmm->link_work, xmm_link_work);
++	platform_set_drvdata(pdev, xmm);
++
++	xmm->vbat = devm_regulator_get(dev, "vbat");
++	if (IS_ERR(xmm->vbat))
++		return dev_err_probe(dev, PTR_ERR(xmm->vbat), "vbat supply\n");
++
++#define GET(field, name, flags) do {						\
++		xmm->field = devm_gpiod_get_optional(dev, name, flags);		\
++		if (IS_ERR(xmm->field))						\
++			return dev_err_probe(dev, PTR_ERR(xmm->field), name "\n"); \
++	} while (0)
++	GET(cp_on, "cp-on", GPIOD_OUT_LOW);
++	GET(cp_reset, "cp-reset", GPIOD_OUT_LOW);
++	GET(reset_req, "reset-req", GPIOD_OUT_LOW);
++	GET(pda_active, "pda-active", GPIOD_OUT_LOW);
++	GET(link_active, "link-active", GPIOD_OUT_LOW);
++	GET(slave_wake, "slave-wake", GPIOD_OUT_LOW);
++	GET(host_wake, "host-wake", GPIOD_IN);
++	GET(phone_active, "phone-active", GPIOD_IN);
++#undef GET
++	if (!xmm->cp_on || !xmm->cp_reset || !xmm->host_wake)
++		return dev_err_probe(dev, -EINVAL, "cp-on, cp-reset and host-wake are required\n");
++
++	xmm->hsic_phy = devm_phy_get(dev, "hsic");
++	if (IS_ERR(xmm->hsic_phy))
++		return dev_err_probe(dev, PTR_ERR(xmm->hsic_phy), "HSIC PHY\n");
++	ret = phy_init(xmm->hsic_phy);
++	if (ret)
++		return dev_err_probe(dev, ret, "HSIC PHY init\n");
++
++	irq = gpiod_to_irq(xmm->host_wake);
++	if (irq < 0)
++		return dev_err_probe(dev, irq, "host-wake IRQ\n");
++	ret = devm_request_irq(dev, irq, xmm_host_wake_irq,
++			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			       "xmm7160-host-wake", xmm);
++	if (ret)
++		return dev_err_probe(dev, ret, "request host-wake IRQ\n");
++
++	xmm->usb_nb.notifier_call = xmm_usb_notify;
++	usb_register_notify(&xmm->usb_nb);
++
++	/* Starts blocked: the radio HAL powers the modem when it boots it. */
++	xmm->rfkill = rfkill_alloc("xmm7160", dev, RFKILL_TYPE_WWAN,
++				   &xmm_rfkill_ops, xmm);
++	if (!xmm->rfkill) {
++		ret = -ENOMEM;
++		goto err_notify;
++	}
++	rfkill_init_sw_state(xmm->rfkill, true);
++	ret = rfkill_register(xmm->rfkill);
++	if (ret) {
++		rfkill_destroy(xmm->rfkill);
++		goto err_notify;
++	}
++	return 0;
++
++err_notify:
++	usb_unregister_notify(&xmm->usb_nb);
++	return dev_err_probe(dev, ret, "rfkill\n");
++}
++
++static void xmm7160_remove(struct platform_device *pdev)
++{
++	struct xmm7160 *xmm = platform_get_drvdata(pdev);
++
++	rfkill_unregister(xmm->rfkill);
++	rfkill_destroy(xmm->rfkill);
++	usb_unregister_notify(&xmm->usb_nb);
++	cancel_work_sync(&xmm->link_work);
++	mutex_lock(&xmm->lock);
++	if (xmm->powered)
++		xmm_power_off(xmm);
++	mutex_unlock(&xmm->lock);
++	phy_exit(xmm->hsic_phy);
++}
++
++static void xmm7160_shutdown(struct platform_device *pdev)
++{
++	struct xmm7160 *xmm = platform_get_drvdata(pdev);
++
++	mutex_lock(&xmm->lock);
++	if (xmm->powered)
++		xmm_power_off(xmm);
++	mutex_unlock(&xmm->lock);
++}
++
++static const struct of_device_id xmm7160_of_match[] = {
++	{ .compatible = "intel,xmm7160" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, xmm7160_of_match);
++
++static struct platform_driver xmm7160_driver = {
++	.driver = {
++		.name = "baseband-xmm7160",
++		.of_match_table = xmm7160_of_match,
++	},
++	.probe = xmm7160_probe,
++	.remove = xmm7160_remove,
++	.shutdown = xmm7160_shutdown,
++};
++module_platform_driver(xmm7160_driver);
++
++MODULE_DESCRIPTION("Intel XMM7160 baseband power and HSIC link control");
++MODULE_LICENSE("GPL");
