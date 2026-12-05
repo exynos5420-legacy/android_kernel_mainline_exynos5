@@ -1,7 +1,7 @@
 From d2eca44f64703664fbf445c82f085f738d3d8a32 Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 05:27:29 +0100
-Subject: [PATCH 14/47] media: s5p-mfc: signal SOURCE_CHANGE after the initial
+Subject: [PATCH 14/55] media: s5p-mfc: signal SOURCE_CHANGE after the initial
  header parse
 
 The stateful decoder interface expects V4L2_EVENT_SOURCE_CHANGE once the
@@ -44,3 +44,6 @@ index e256d3322..2ff88f378 100644
  
  		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
  			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
+-- 
+2.53.0
+

@@ -1,7 +1,7 @@
 From 9e91511b91cbee137c78c3e655bc72dcbe2de70a Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Tue, 1 Dec 2026 02:29:31 +0100
-Subject: [PATCH 02/47] HACK: ANDROID: report a configurable kernel version to
+Subject: [PATCH 02/55] HACK: ANDROID: report a configurable kernel version to
  bpf/net userspace
 
 NetBpfLoad (Android 17) refuses 32-bit userspace on 6.2+ kernels (unless
@@ -66,3 +66,6 @@ index 7e82f43e9..34bb04e4a 100644
  #ifdef CONFIG_ANDROID_SPOOF_BPF_KERNEL_BITNESS
  	/*
  	 * HACK: Android's bpfloader / NetBpfLoad (25Q2+) refuse to run on a
+-- 
+2.53.0
+

@@ -1,0 +1,77 @@
+From 2bb8c110f6ebe85db88a15edb29943ed7eb672a6 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:13 +0100
+Subject: [PATCH 51/55] Input: tm2-touchkey: LED name from DT label, retry LED
+ commands
+
+Allow label = "button-backlight" so the Android lights HAL finds the LED, and
+retry the TC300K/TC360 LED command since the controller NAKs while scanning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/keyboard/tm2-touchkey.c | 28 ++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/input/keyboard/tm2-touchkey.c b/drivers/input/keyboard/tm2-touchkey.c
+index 55d699d90..86620d728 100644
+--- a/drivers/input/keyboard/tm2-touchkey.c
++++ b/drivers/input/keyboard/tm2-touchkey.c
+@@ -19,6 +19,7 @@
+ #include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/property.h>
+ #include <linux/pm.h>
+ #include <linux/regulator/consumer.h>
+ 
+@@ -89,6 +90,7 @@ static int tm2_touchkey_led_brightness_set(struct led_classdev *led_dev,
+ 		container_of(led_dev, struct tm2_touchkey_data, led_dev);
+ 	u32 volt;
+ 	u8 data;
++	int error = 0, i;
+ 
+ 	if (brightness == LED_OFF) {
+ 		volt = TM2_TOUCHKEY_LED_VOLTAGE_MIN;
+@@ -101,10 +103,23 @@ static int tm2_touchkey_led_brightness_set(struct led_classdev *led_dev,
+ 	if (!touchkey->variant->fixed_regulator)
+ 		regulator_set_voltage(touchkey->vdd, volt, volt);
+ 
+-	return touchkey->variant->no_reg ?
+-		i2c_smbus_write_byte(touchkey->client, data) :
+-		i2c_smbus_write_byte_data(touchkey->client,
+-					  touchkey->variant->base_reg, data);
++	/*
++	 * TC300K/TC360 NAK while scanning a touch; a lost LED_OFF leaves the
++	 * backlight on until the next brightness change. Retry like the
++	 * downstream tc300k driver does.
++	 */
++	for (i = 0; i < 5; i++) {
++		error = touchkey->variant->no_reg ?
++			i2c_smbus_write_byte(touchkey->client, data) :
++			i2c_smbus_write_byte_data(touchkey->client,
++						  touchkey->variant->base_reg, data);
++		if (!error)
++			return 0;
++		usleep_range(5000, 6000);
++	}
++	dev_err(&touchkey->client->dev, "LED %s failed: %d\n",
++		brightness == LED_OFF ? "off" : "on", error);
++	return error;
+ }
+ 
+ static int tm2_touchkey_power_enable(struct tm2_touchkey_data *touchkey)
+@@ -277,7 +292,10 @@ static int tm2_touchkey_probe(struct i2c_client *client)
+ 	}
+ 
+ 	/* led device */
+-	touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
++	/* allow e.g. "button-backlight" so the Android lights HAL finds it */
++	if (device_property_read_string(&client->dev, "label",
++					&touchkey->led_dev.name))
++		touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
+ 	touchkey->led_dev.brightness = LED_ON;
+ 	touchkey->led_dev.max_brightness = LED_ON;
+ 	touchkey->led_dev.brightness_set_blocking =
+-- 
+2.53.0
+

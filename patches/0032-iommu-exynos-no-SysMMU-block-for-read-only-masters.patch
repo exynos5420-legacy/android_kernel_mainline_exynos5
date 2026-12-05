@@ -1,7 +1,7 @@
 From 86125fe50a778170ebe5fa92da0193122f492bd3 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 00:17:28 +0100
-Subject: [PATCH 32/47] iommu/exynos: no SysMMU block for read-only masters
+Subject: [PATCH 32/55] iommu/exynos: no SysMMU block for read-only masters
 
 Add the "samsung,read-only-master" property: TLB invalidations of such a
 SysMMU skip sysmmu_block(). A master that only reads (display scanout)
@@ -86,3 +86,6 @@ index 426257499..011820cf0 100644
  			__sysmmu_tlb_invalidate(data);
  			sysmmu_unblock(data);
  		}
+-- 
+2.53.0
+

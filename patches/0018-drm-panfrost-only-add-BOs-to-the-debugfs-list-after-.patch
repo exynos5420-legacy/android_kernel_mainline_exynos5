@@ -1,7 +1,7 @@
 From d9f75f6ccc4ebadbe39525286b212c936db008ab Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 15:19:35 +0100
-Subject: [PATCH 18/47] drm/panfrost: only add BOs to the debugfs list after
+Subject: [PATCH 18/55] drm/panfrost: only add BOs to the debugfs list after
  shmem creation succeeded
 
 __drm_gem_shmem_create() kfree()s the object on failure without calling
@@ -52,3 +52,6 @@ index 85d6289a6..e2b204443 100644
  
  	/*
  	 * We assign this generic label because this function cannot
+-- 
+2.53.0
+

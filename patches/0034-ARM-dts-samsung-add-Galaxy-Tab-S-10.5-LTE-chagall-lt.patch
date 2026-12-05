@@ -1,7 +1,7 @@
 From c163a53948545de68d4b9e201ff9ed31f8baddc6 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 00:34:45 +0100
-Subject: [PATCH 34/47] ARM: dts: samsung: add Galaxy Tab S 10.5 LTE
+Subject: [PATCH 34/55] ARM: dts: samsung: add Galaxy Tab S 10.5 LTE
  (chagall-lte)
 
 SM-T805: chagall-wifi plus the LTE compatible, and the Exynos5420 fixes
@@ -122,3 +122,6 @@ index 000000000..be829f46c
 +&mmc_1 {
 +	fifo-mode;
 +};
+-- 
+2.53.0
+

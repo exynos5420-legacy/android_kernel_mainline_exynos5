@@ -1,7 +1,7 @@
 From ce9f95998cbb362ced45bb51a7a463a0f2d0e8a7 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 19:08:47 +0100
-Subject: [PATCH 43/47] chagall-lte: reserve sboot log buffers; s6tnmr7: dim
+Subject: [PATCH 43/55] chagall-lte: reserve sboot log buffers; s6tnmr7: dim
  default, no mDNIe
 
 - DT: no-map reservation for 0x26000000-0x2643ffff (sec_log, sec_tima_log,
@@ -145,3 +145,6 @@ index 30216c76e..ed1d69293 100644
  	ctx->ready_gpio = devm_gpiod_get(dev, "ready", GPIOD_IN);
  	if (IS_ERR(ctx->ready_gpio))
  		return dev_err_probe(dev, PTR_ERR(ctx->ready_gpio),
+-- 
+2.53.0
+

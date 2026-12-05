@@ -1,0 +1,300 @@
+From 0d8f285bf2a4d55482a5423842e2b8a6e8b7132a Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:14 +0100
+Subject: [PATCH 55/55] ARM: dts: exynos5420-chagall-lte: BT, touchkeys, home
+ key, audio, front camera
+
+- serial_0 uart-has-rtscts + BT pinctrl (BCM4354 answered no HCI_Reset)
+- TC300K touchkeys + button-backlight on i2c-gpio (tm2-touchkey)
+- home key KEY_HOMEPAGE like v1awifi
+- WM5102 SPI feedback delay
+- front camera S5K6B2 (CCS/SMIA) -> CSIS1 -> FIMC-Lite B
+- fingerprint secdma buffer fixed in lowmem
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/samsung/exynos5420-chagall-lte.dts    | 241 +++++++++++++++++-
+ 1 file changed, 234 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+index ac4166667..e42ded2b3 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-lte.dts
+@@ -95,11 +95,14 @@ / {
+ 	modem {
+ 		compatible = "intel,xmm7160";
+ 		/*
+-		 * No phys here: the HSIC PHY (usb2_phy 1, EHCI port 2) is powered
+-		 * by the EHCI node; switching it from here resets the running
+-		 * EHCI (shared host/HSIC power-on with link reset).
++		 * The HSIC PHY (usb2_phy 1, EHCI port 2) is held powered by this
++		 * node too, so EHCI rebinds never power it down.
+ 		 */
+ 		usb-host = <&usbhost2>;
++		phys = <&usb2_phy 1>;
++		phy-names = "hsic";
++		clocks = <&s2mps11_osc S2MPS11_CLK_CP>;
++		clock-names = "sleep";
+ 
+ 		cp-on-gpios = <&gpg1 4 GPIO_ACTIVE_HIGH>;
+ 		cp-reset-gpios = <&gpg0 4 GPIO_ACTIVE_HIGH>;
+@@ -109,6 +112,9 @@ modem {
+ 		slave-wake-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;
+ 		host-wake-gpios = <&gpx1 2 GPIO_ACTIVE_HIGH>;
+ 		phone-active-gpios = <&gpx2 7 GPIO_ACTIVE_HIGH>;
++		cp-dump-int-gpios = <&gpx2 6 GPIO_ACTIVE_HIGH>;
++		ap-dump-int-gpios = <&gpg1 6 GPIO_ACTIVE_HIGH>;
++		suspend-req-gpios = <&gpg1 3 GPIO_ACTIVE_HIGH>;
+ 	};
+ };
+ 
+@@ -143,10 +149,9 @@ ramoops@5f000000 {
+ 			pmsg-size = <0x40000>;
+ 		};
+ 
+-		fp_secdma: fp-secdma {
+-			size = <0x20000>;
+-			alignment = <0x100000>;
+-			alloc-ranges = <0x20000000 0x60000000>;
++		fp_secdma: fp-secdma@4e000000 {
++			/* fixed, in lowmem like stock ION secdma (TEST: highmem 0x7ff00000/0x5ee00000 never saw TZ writes) */
++			reg = <0x4e000000 0x20000>;
+ 			no-map;
+ 		};
+ 	};
+@@ -267,6 +272,11 @@ wm5102: audio-codec@0 {
+ 
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&codec_irq>;
++
++		/* downstream spi_audio_csi.fb_delay = 0x2 */
++		controller-data {
++			samsung,spi-feedback-delay = <2>;
++		};
+ 	};
+ };
+ 
+@@ -486,3 +496,220 @@ &usbhost2 {
+ 	phys = <&usb2_phy 0>, <&usb2_phy 1>;
+ 	phy-names = "host", "hsic";
+ };
++
++/* Bluetooth: BCM4354 on UART0 (stock GPIO_BT_EN gpg0-7, BT_WAKE gpx3-2, BT_HOST_WAKE gpx2-1) */
++&serial_0 {
++	uart-has-rtscts;
++	pinctrl-0 = <&uart0_data &uart0_fctl>;
++	pinctrl-names = "default";
++	status = "okay";
++
++	bluetooth {
++		compatible = "brcm,bcm43540-bt";
++		max-speed = <1500000>;
++		pinctrl-0 = <&bt_en &bt_wake &bt_host_wakeup>;
++		pinctrl-names = "default";
++		shutdown-gpios = <&gpg0 7 GPIO_ACTIVE_HIGH>;
++		device-wakeup-gpios = <&gpx3 2 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&gpx2>;
++		interrupts = <1 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "host-wakeup";
++		clocks = <&s2mps11_osc S2MPS11_CLK_BT>;
++		clock-names = "lpo";
++	};
++};
++
++/* BT control pins as on SM-P900 (v1awifi, BT works there) */
++&pinctrl_0 {
++	bt_host_wakeup: bt-host-wakeup-pins {
++		samsung,pins = "gpx2-1";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++
++	bt_wake: bt-wake-pins {
++		samsung,pins = "gpx3-2";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
++	};
++};
++
++&pinctrl_2 {
++	bt_en: bt-en-pins {
++		samsung,pins = "gpg0-7";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++};
++
++/*
++ * Coreriver TC300K back/recents touchkeys + backlight (downstream
++ * board-chagall-input.c: bit-banged I2C on GPD1(4)/GPD1(5), 0x60, IRQ GPX0(0)
++ * falling, vtouch_1.8v = LDO30, key_led_3.3v = LDO38). Same protocol as the
++ * TC360 handled by tm2-touchkey.
++ */
++/ {
++	i2c-touchkey {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpd1 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpd1 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		touchkey@60 {
++			compatible = "coreriver,tc360-touchkey";
++			reg = <0x60>;
++			interrupt-parent = <&gpx0>;
++			interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&touchkey_irq>;
++			vcc-supply = <&ldo30_reg>;
++			vdd-supply = <&ldo38_reg>;
++			linux,keycodes = <KEY_BACK KEY_APPSELECT>;
++			label = "button-backlight";
++		};
++	};
++};
++
++&pinctrl_0 {
++	touchkey_irq: touchkey-irq-pins {
++		samsung,pins = "gpx0-0";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++};
++
++/* Android maps KEY_HOME to MOVE_HOME; v1awifi uses KEY_HOMEPAGE (= HOME) */
++&{/gpio-keys} {
++	key-home {
++		linux,code = <KEY_HOMEPAGE>;
++	};
++};
++
++/*
++ * Front camera: Samsung S5K6B2 (SMIA register map, model id 0x6B20) at 0x35.
++ * Path as found on the SM-P900 UEFI/Windows port (~/exynos5 cam notes):
++ * sensor I2C on the ISP I2C2 pins GPF0(4/5) (driven as i2c-gpio here, max
++ * drive strength for the long flex), MCLK sclk_isp_sensor2 on GPH0(7),
++ * AVDD 2.8 V enable GPY7(0), DVDD 1.8 V = LDO20 (vt_cam_1.8v), reset
++ * GPE0(4), VT_CAM_ID GPY7(2) low, 4-lane CSI-2 into CSIS1 + FIMC-Lite B.
++ */
++/ {
++	aliases {
++		fimc-lite1 = &fimc_lite_1;
++		csis1 = &csis_1;
++	};
++
++	vt_cam_avdd: regulator-vt-cam-avdd {
++		compatible = "regulator-fixed";
++		regulator-name = "VT_CAM_AVDD_2V8";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&gpy7 0 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++	};
++
++	i2c-vt-cam {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpf0 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpf0 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&vt_cam_i2c>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		s5k6b2: camera-sensor@35 {
++			compatible = "nokia,smia";
++			reg = <0x35>;
++			clocks = <&clock CLK_SCLK_ISP_SENSOR2>;
++			clock-frequency = <24000000>;
++			reset-gpios = <&gpe0 4 GPIO_ACTIVE_LOW>;
++			vana-supply = <&vt_cam_avdd>;
++			vio-supply = <&ldo20_reg>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&vt_cam_mclk &vt_cam_id>;
++
++			port {
++				s5k6b2_ep: endpoint {
++					remote-endpoint = <&csis1_ep>;
++					data-lanes = <1 2 3 4>;
++					clock-lanes = <0>;
++					link-frequencies = /bits/ 64 <80000000 74000000 72000000 66000000 60000000 48000000 40000000>;
++				};
++			};
++		};
++	};
++
++	camera: camera@13c00000 {
++		compatible = "samsung,fimc";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++		clocks = <&clock CLK_SCLK_ISP_SENSOR0>, <&clock CLK_SCLK_ISP_SENSOR2>;
++		clock-names = "sclk_cam0", "sclk_cam1";
++
++		fimc_lite_1: fimc-lite@13c10000 {
++			compatible = "samsung,exynos5250-fimc-lite";
++			reg = <0x13c10000 0x1000>;
++			interrupts = <GIC_SPI 126 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clock CLK_FIMC_LITE1>;
++			clock-names = "flite";
++			power-domains = <&gsc_pd>;
++		};
++
++		csis_1: csis@13c30000 {
++			compatible = "samsung,exynos5250-csis";
++			reg = <0x13c30000 0x4000>;
++			interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clock CLK_GSCL_WB>, <&clock CLK_GSCL_WB>;
++			clock-names = "csis", "sclk_csis";
++			clock-frequency = <166000000>;
++			bus-width = <4>;
++			phys = <&mipi_phy 2>;
++			phy-names = "csis";
++			power-domains = <&gsc_pd>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@4 {
++				reg = <4>;
++				csis1_ep: endpoint {
++					remote-endpoint = <&s5k6b2_ep>;
++					data-lanes = <1 2 3 4>;
++					samsung,csis-hs-settle = <16>;
++				};
++			};
++		};
++	};
++};
++
++&pinctrl_2 {
++	vt_cam_i2c: vt-cam-i2c-pins {
++		samsung,pins = "gpf0-4", "gpf0-5";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
++	};
++};
++
++&pinctrl_3 {
++	vt_cam_mclk: vt-cam-mclk-pins {
++		samsung,pins = "gph0-7";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
++	};
++};
++
++&pinctrl_0 {
++	vt_cam_id: vt-cam-id-pins {
++		samsung,pins = "gpy7-2";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-val = <0>;
++	};
++};
+-- 
+2.53.0
+

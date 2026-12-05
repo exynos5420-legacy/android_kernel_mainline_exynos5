@@ -1,7 +1,7 @@
 From 8d2e654dca57ded889dbbed967588a474208d3e0 Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 03:15:18 +0100
-Subject: [PATCH 10/47] media: rc: add Samsung SM-P900 (v1a) FPGA IR blaster
+Subject: [PATCH 10/55] media: rc: add Samsung SM-P900 (v1a) FPGA IR blaster
  driver
 
 The IR LED of the Galaxy Note Pro 12.2 is driven by a small iCE40 FPGA.
@@ -475,3 +475,6 @@ index 000000000..a66b54dd3
 +MODULE_DESCRIPTION("Samsung SM-P900 (v1a) FPGA IR blaster");
 +MODULE_LICENSE("GPL");
 +MODULE_FIRMWARE(V1A_IR_FW);
+-- 
+2.53.0
+

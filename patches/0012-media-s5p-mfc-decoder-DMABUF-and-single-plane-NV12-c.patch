@@ -1,7 +1,7 @@
 From 761de7a53dc357588bf57bd76bfabc4d8796c42e Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 05:20:01 +0100
-Subject: [PATCH 12/47] media: s5p-mfc: decoder DMABUF and single-plane NV12
+Subject: [PATCH 12/55] media: s5p-mfc: decoder DMABUF and single-plane NV12
  capture
 
 Let the decoder import DMABUF on both queues (MFC sits behind its own
@@ -306,3 +306,6 @@ index 98f8292b3..8853ba59a 100644
  	writel(ctx->total_dpb_count, mfc_regs->d_num_dpb);
  	writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
  	writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);
+-- 
+2.53.0
+

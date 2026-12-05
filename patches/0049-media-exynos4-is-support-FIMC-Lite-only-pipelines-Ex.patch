@@ -1,0 +1,47 @@
+From b5b4a5bf13ef260b739923d7ea6f3603137289dd Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:13 +0100
+Subject: [PATCH 49/55] media: exynos4-is: support FIMC-Lite-only pipelines
+ (Exynos5420)
+
+Skip the FIMC-Lite -> FIMC-IS link when there is no FIMC-IS and use the
+FIMC-Lite device for runtime PM when no FIMC is present.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/samsung/exynos4-is/media-dev.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/exynos4-is/media-dev.c b/drivers/media/platform/samsung/exynos4-is/media-dev.c
+index e9d7875cf..46a0e3590 100644
+--- a/drivers/media/platform/samsung/exynos4-is/media-dev.c
++++ b/drivers/media/platform/samsung/exynos4-is/media-dev.c
+@@ -589,9 +589,12 @@ static int register_fimc_lite_entity(struct fimc_md *fmd,
+ 	v4l2_set_subdev_hostdata(sd, ep);
+ 
+ 	ret = v4l2_device_register_subdev(&fmd->v4l2_dev, sd);
+-	if (!ret)
++	if (!ret) {
+ 		fmd->fimc_lite[fimc_lite->index] = fimc_lite;
+-	else
++		/* FIMC-Lite-only boards (Exynos5420): use it for runtime PM */
++		if (!fmd->pmf && fimc_lite->pdev)
++			fmd->pmf = &fimc_lite->pdev->dev;
++	} else
+ 		v4l2_err(&fmd->v4l2_dev, "Failed to register FIMC.LITE%d\n",
+ 			 fimc_lite->index);
+ 	return ret;
+@@ -887,7 +890,9 @@ static int __fimc_md_create_flite_source_links(struct fimc_md *fmd)
+ 					       sink, 0, 0);
+ 		if (ret)
+ 			break;
+-		/* Link from FIMC-LITE to IS-ISP subdev */
++		/* Link from FIMC-LITE to IS-ISP subdev (absent on FIMC-Lite-only boards) */
++		if (!fmd->fimc_is)
++			continue;
+ 		sink = &fmd->fimc_is->isp.subdev.entity;
+ 		ret = media_create_pad_link(source, FLITE_SD_PAD_SOURCE_ISP,
+ 					       sink, 0, 0);
+-- 
+2.53.0
+

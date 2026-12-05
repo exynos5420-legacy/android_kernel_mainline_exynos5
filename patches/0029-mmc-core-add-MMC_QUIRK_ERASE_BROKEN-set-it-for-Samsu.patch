@@ -1,7 +1,7 @@
 From 1c4f2a47c77bae7fa43300a16bce99fd6dcb7adc Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 23:32:25 +0100
-Subject: [PATCH 29/47] mmc: core: add MMC_QUIRK_ERASE_BROKEN, set it for
+Subject: [PATCH 29/55] mmc: core: add MMC_QUIRK_ERASE_BROKEN, set it for
  Samsung BWBC3R
 
 On the Samsung BWBC3R eMMC (SM-P900), data written to recently discarded
@@ -70,3 +70,6 @@ index 8151f2240..beb2c2f99 100644
  
  	bool			written_flag;	/* Indicates eMMC has been written since power on */
  	bool			reenable_cmdq;	/* Re-enable Command Queue */
+-- 
+2.53.0
+

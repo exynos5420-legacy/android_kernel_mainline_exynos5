@@ -1,0 +1,36 @@
+From 57f24d457e0234ae02e0912d58bff2d0dbeffdc9 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:13 +0100
+Subject: [PATCH 50/55] media: ccs: tolerate SMIA sensors without PHY control
+ capability
+
+The S5K6B2 (SMIA 1.0) reports no PHY_CTRL_CAPABILITY; keep its default PHY
+timing instead of failing the probe.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/ccs/ccs-core.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/ccs/ccs-core.c b/drivers/media/i2c/ccs/ccs-core.c
+index 3f7162f3d..4b0eabb28 100644
+--- a/drivers/media/i2c/ccs/ccs-core.c
++++ b/drivers/media/i2c/ccs/ccs-core.c
+@@ -1533,8 +1533,12 @@ static int ccs_update_phy_ctrl(struct ccs_sensor *sensor)
+ 		   CCS_PHY_CTRL_CAPABILITY_UI_PHY_CTL) {
+ 		val = CCS_PHY_CTRL_UI;
+ 	} else {
+-		dev_err(&client->dev, "manual PHY control not supported\n");
+-		return -EINVAL;
++		/*
++		 * SMIA (pre-CCS) sensors such as the S5K6B2 report no PHY control
++		 * capability; keep their default PHY timing instead of failing.
++		 */
++		dev_warn(&client->dev, "no PHY control capability, using sensor default\n");
++		return 0;
+ 	}
+ 
+ 	return ccs_write(sensor, PHY_CTRL, val);
+-- 
+2.53.0
+

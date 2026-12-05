@@ -1,7 +1,7 @@
 From 0b71ed49e50438ad088fbc0eb45bd615112210f6 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 00:17:28 +0100
-Subject: [PATCH 33/47] mmc: core: add MMC_QUIRK_CACHE_BROKEN, set it for
+Subject: [PATCH 33/55] mmc: core: add MMC_QUIRK_CACHE_BROKEN, set it for
  Samsung BWBC3R
 
 Run the SM-P900 eMMC without its 64 MiB volatile cache, like the Windows
@@ -65,3 +65,6 @@ index beb2c2f99..10621f332 100644
  
  	bool			written_flag;	/* Indicates eMMC has been written since power on */
  	bool			reenable_cmdq;	/* Re-enable Command Queue */
+-- 
+2.53.0
+

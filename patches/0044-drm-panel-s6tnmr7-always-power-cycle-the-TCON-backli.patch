@@ -1,7 +1,7 @@
 From 1c61b94b56d152394e20c0dcf4d43318d5755786 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 19:21:01 +0100
-Subject: [PATCH 44/47] drm/panel: s6tnmr7: always power-cycle the TCON,
+Subject: [PATCH 44/55] drm/panel: s6tnmr7: always power-cycle the TCON,
  backlight named "panel"
 
 Taking over the TCON as sboot left it keeps sboot colour setup and
@@ -81,3 +81,6 @@ index ed1d69293..6690a4d9d 100644
  						 &s6tnmr7_bl_ops, &props);
  	if (IS_ERR(ctx->bl))
  		return dev_err_probe(dev, PTR_ERR(ctx->bl),
+-- 
+2.53.0
+

@@ -1,0 +1,47 @@
+From 1485943d9d016ca7bd0eb3a6283e8746ced67b8e Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:13 +0100
+Subject: [PATCH 48/55] clk: exynos5420: power the whole GSC domain during
+ transitions
+
+Enable all GSCL0/1 IP gates and the aclk333_432_gscl bus gate (sboot leaves
+it off) while the GSC power domain switches, and park the GSC user muxes on
+XTAL, as downstream does. Without this the domain never finishes power-on
+(STATUS stuck at 6) once FIMC-Lite uses it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/samsung/clk-exynos5420.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/samsung/clk-exynos5420.c b/drivers/clk/samsung/clk-exynos5420.c
+index a9df4e6db..a672dca28 100644
+--- a/drivers/clk/samsung/clk-exynos5420.c
++++ b/drivers/clk/samsung/clk-exynos5420.c
+@@ -1259,9 +1259,21 @@ static const struct samsung_gate_clock exynos5x_gsc_gate_clks[] __initconst = {
+ };
+ 
+ static struct exynos5_subcmu_reg_dump exynos5x_gsc_suspend_regs[] = {
+-	{ GATE_IP_GSCL0, 0x3, 0x3 },	/* GSC gates */
+-	{ GATE_IP_GSCL1, 0xc0, 0xc0 },	/* GSC gates */
++	/*
++	 * GSC0/1 plus the FIMC-3AA / FIMC-Lite 0/1/3 and their SMMU gates that
++	 * live in the GSC domain: all IP clocks of the domain must run for the
++	 * power-on handshake, else "Power domain GSC enable failed" once the
++	 * camera (FIMC-Lite) uses it.
++	 */
++	{ GATE_IP_GSCL0, 0xffffffff, 0xffffffff },	/* all GSCL0 gates (downstream) */
++	{ GATE_IP_GSCL1, 0xffff, 0xffff },	/* all GSCL1 gates (downstream) */
+ 	{ SRC_TOP5, 0, BIT(28) },	/* MUX mout_user_aclk300_gscl */
++	{ SRC_TOP4, 0, BIT(0) },	/* MUX mout_user_aclk333_432_gscl -> XTAL */
++	/*
++	 * aclk333_432_gscl bus gate (FIMC-Lite/3AA bus): sboot leaves it off and
++	 * without it the GSC domain never finishes power-on (STATUS stuck at 6).
++	 */
++	{ GATE_BUS_TOP, BIT(7), BIT(7) },
+ 	{ DIV2_RATIO0, 0, 0x30 },	/* DIV dout_gscl_blk_300 */
+ };
+ 
+-- 
+2.53.0
+

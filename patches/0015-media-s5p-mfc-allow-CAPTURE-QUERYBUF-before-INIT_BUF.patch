@@ -1,7 +1,7 @@
 From e12a0466ac5a2370bc1c0f46e3ab259841794e2a Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 05:27:30 +0100
-Subject: [PATCH 15/47] media: s5p-mfc: allow CAPTURE QUERYBUF before
+Subject: [PATCH 15/55] media: s5p-mfc: allow CAPTURE QUERYBUF before
  INIT_BUFFERS with DMABUF
 
 DMABUF capture buffers are registered on first QBUF, so the context is
@@ -28,3 +28,6 @@ index 24aa95840..42a8fb9ad 100644
  			buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
  		ret = vb2_querybuf(&ctx->vq_dst, buf);
  		if (buf->memory == V4L2_MEMORY_MMAP)
+-- 
+2.53.0
+

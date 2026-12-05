@@ -1,0 +1,1045 @@
+From 39bc503e2a7233411dbd6a88a457ce5e43c41459 Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:14 +0100
+Subject: [PATCH 54/55] net: usb: xmm7160 / cdc-acm: XMM7160 IPC link and HSIC
+ fixes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/usb/baseband-xmm7160.c | 831 +++++++++++++++++++++++++++--
+ drivers/usb/class/cdc-acm.c        |   8 +
+ 2 files changed, 798 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/net/usb/baseband-xmm7160.c b/drivers/net/usb/baseband-xmm7160.c
+index ad71e301b..d76bfd553 100644
+--- a/drivers/net/usb/baseband-xmm7160.c
++++ b/drivers/net/usb/baseband-xmm7160.c
+@@ -12,6 +12,7 @@
+  * functions are handled by usbfs (boot) and the cdc_acm / cdc_ncm class
+  * drivers (main firmware). Power is exposed as a WWAN rfkill switch.
+  */
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/gpio/consumer.h>
+@@ -26,8 +27,16 @@
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/rfkill.h>
++#include <linux/slab.h>
+ #include <linux/usb.h>
++#include <linux/usb/ch11.h>
++#include <linux/usb/hcd.h>
+ #include <linux/workqueue.h>
++#include <linux/uaccess.h>
++#include <linux/pm_runtime.h>
++#include <linux/poll.h>
++#include <linux/miscdevice.h>
++#include <linux/kfifo.h>
+ 
+ #define XMM_VID_INTEL		0x8087
+ 
+@@ -45,35 +54,29 @@ struct xmm7160 {
+ 	struct gpio_desc *host_wake;		/* IPC_HOST_WAKEUP (CP -> AP) */
+ 	struct gpio_desc *slave_wake;		/* IPC_SLAVE_WAKEUP (AP -> CP) */
+ 	struct gpio_desc *phone_active;		/* PHONE_ACTIVE (CP -> AP) */
++	struct gpio_desc *cp_dump_int;		/* CP_DUMP_INT (CP -> AP) */
++	struct gpio_desc *ap_dump_int;		/* AP_DUMP_INT (AP -> CP), held low */
++	struct gpio_desc *suspend_req;		/* SUSPEND_REQUEST, unused, held low */
++	int irq;
++	bool irq_on;
+ 	struct work_struct link_work;
+ 	struct notifier_block usb_nb;
+ 	struct mutex lock;
+ 	bool powered;
+ 	bool phy_on;
++	bool main_up;				/* main firmware enumerated */
++	u32 port;				/* EHCI root-hub port of the HSIC link */
++	unsigned long host_bound;		/* jiffies of the last EHCI bind */
+ };
+ 
+-static void xmm_phy(struct xmm7160 *xmm, bool on)
+-{
+-	/*
+-	 * Optional: on Exynos5420 the HSIC PHY shares its power-on with the
+-	 * host PHY, which pulses the EHCI link reset; there the PHYs belong
+-	 * to the EHCI node and stay on.
+-	 */
+-	if (!xmm->hsic_phy || xmm->phy_on == on)
+-		return;
+-	if (on)
+-		phy_power_on(xmm->hsic_phy);
+-	else
+-		phy_power_off(xmm->hsic_phy);
+-	xmm->phy_on = on;
+-}
+-
+ /*
+  * HSIC has no reliable connect/disconnect detection here: the stock link PM
+  * switches the EHCI off and on around every modem (re-)enumeration.  Do the
+  * same by unbinding / binding the EHCI driver: a fresh controller sees the
+  * modem's connect, an unbound one drops whatever was on the port.
+  */
++static struct xmm7160 *xmm_global;	/* single modem: the IPC driver needs the GPIOs */
++
+ static void xmm_usb_host(struct xmm7160 *xmm, bool on)
+ {
+ 	int ret;
+@@ -86,11 +89,54 @@ static void xmm_usb_host(struct xmm7160 *xmm, bool on)
+ 		ret = device_attach(xmm->usb_host);
+ 		if (ret < 0)
+ 			dev_err(xmm->dev, "EHCI bind failed: %d\n", ret);
++		xmm->host_bound = jiffies;
+ 	} else if (xmm->usb_host->driver) {
+ 		device_release_driver(xmm->usb_host);
+ 	}
+ }
+ 
++static irqreturn_t xmm_host_wake_irq(int irq, void *data);
++
++/*
++ * The CP sits on VBAT and is only held in reset when "off": an AP pin
++ * driving or pulling a CP pad back-powers it and the next boot never
++ * reaches HSIC connect. Like the stock board code (xmm_gpio_revers_bias_*),
++ * drive every CP-facing line low across the reset, inputs included, and
++ * turn the inputs back afterwards.
++ */
++static void xmm_bias_clear(struct xmm7160 *xmm)
++{
++	if (xmm->irq_on) {
++		free_irq(xmm->irq, xmm);	/* host-wake can't be an output while it is an IRQ */
++		xmm->irq_on = false;
++	}
++	gpiod_set_value_cansleep(xmm->pda_active, 0);
++	gpiod_set_value_cansleep(xmm->link_active, 0);
++	gpiod_set_value_cansleep(xmm->slave_wake, 0);
++	gpiod_direction_output(xmm->phone_active, 0);
++	gpiod_direction_output(xmm->cp_dump_int, 0);
++	gpiod_direction_output(xmm->host_wake, 0);
++	msleep(20);
++}
++
++static void xmm_bias_restore(struct xmm7160 *xmm)
++{
++	int ret;
++
++	gpiod_direction_input(xmm->phone_active);
++	gpiod_direction_input(xmm->cp_dump_int);
++	gpiod_direction_input(xmm->host_wake);
++	if (xmm->irq_on)
++		return;
++	ret = request_irq(xmm->irq, xmm_host_wake_irq,
++			  IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			  "xmm7160-host-wake", xmm);
++	if (ret)
++		dev_err(xmm->dev, "host-wake IRQ: %d\n", ret);
++	else
++		xmm->irq_on = true;
++}
++
+ static void xmm_power_on(struct xmm7160 *xmm)
+ {
+ 	int ret;
+@@ -101,11 +147,14 @@ static void xmm_power_on(struct xmm7160 *xmm)
+ 
+ 	/*
+ 	 * The boot ROM signals its HSIC connect once: the host must be bound
+-	 * and settled by then (a controller bound just before is not ready
+-	 * for seconds).  Power-off leaves it freshly rebound for that.
++	 * and settled before the CP leaves reset.
+ 	 */
+ 	xmm_usb_host(xmm, true);
++	/* a freshly bound EHCI misses the boot ROM's connect for a while */
++	if (time_before(jiffies, xmm->host_bound + 3 * HZ))
++		msleep(jiffies_to_msecs(xmm->host_bound + 3 * HZ - jiffies));
+ 
++	xmm_bias_clear(xmm);
+ 	gpiod_set_value_cansleep(xmm->reset_req, 0);
+ 	gpiod_set_value_cansleep(xmm->cp_on, 0);
+ 	gpiod_set_value_cansleep(xmm->cp_reset, 0);
+@@ -118,18 +167,44 @@ static void xmm_power_on(struct xmm7160 *xmm)
+ 	udelay(60);
+ 	gpiod_set_value_cansleep(xmm->cp_on, 0);
+ 	msleep(20);
++	xmm_bias_restore(xmm);
+ 	gpiod_set_value_cansleep(xmm->pda_active, 1);
+ 
+ 	/* Boot ROM enumerates on HSIC right away */
+ 	gpiod_set_value_cansleep(xmm->link_active, 1);
+-	xmm_phy(xmm, true);
+ 	xmm->powered = true;
++	cancel_work(&xmm->link_work);	/* edges from the bias clear */
+ 	dev_info(xmm->dev, "powered on\n");
+ }
+ 
++/*
++ * HSIC has no disconnect detection: when the CP resets under a live link the
++ * HSIC PHY keeps stale link state and every later port reset times out.
++ * Switching the root-hub port off from the host side while the CP is still
++ * up tears the link down cleanly; the next CP connect then enumerates.
++ */
++static void xmm_port_off(struct xmm7160 *xmm)
++{
++	struct usb_hcd *hcd;
++	struct usb_device *rh;
++	int ret;
++
++	if (!xmm->usb_host || !xmm->usb_host->driver)
++		return;
++	hcd = dev_get_drvdata(xmm->usb_host);
++	rh = hcd ? hcd->self.root_hub : NULL;
++	if (!rh)
++		return;
++	ret = usb_control_msg(rh, usb_sndctrlpipe(rh, 0), USB_REQ_CLEAR_FEATURE,
++			      USB_RT_PORT, USB_PORT_FEAT_POWER, xmm->port,
++			      NULL, 0, 1000);
++	dev_info(xmm->dev, "HSIC port %u power off: %d\n", xmm->port, ret);
++}
++
+ static void xmm_power_off(struct xmm7160 *xmm)
+ {
+-	xmm_phy(xmm, false);
++	xmm_port_off(xmm);
++	msleep(20);
+ 	gpiod_set_value_cansleep(xmm->link_active, 0);
+ 	gpiod_set_value_cansleep(xmm->slave_wake, 0);
+ 	gpiod_set_value_cansleep(xmm->pda_active, 0);
+@@ -142,6 +217,7 @@ static void xmm_power_off(struct xmm7160 *xmm)
+ 	xmm_usb_host(xmm, false);
+ 	xmm_usb_host(xmm, true);
+ 	xmm->powered = false;
++	xmm->main_up = false;
+ 	dev_info(xmm->dev, "powered off\n");
+ }
+ 
+@@ -162,31 +238,633 @@ static const struct rfkill_ops xmm_rfkill_ops = {
+ 	.set_block = xmm_set_block,
+ };
+ 
++/* The radio HAL writes 1 once the EBL is up (or after HW_RESET): re-enumeration. */
++static bool xmm_is_main(struct usb_device *udev)
++{
++	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
++	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
++
++	return (vid == 0x1519 && pid == 0x0443) || (vid == XMM_VID_INTEL && pid == 0x0940);
++}
++
++/* Is the main firmware on the HSIC port right now (no notifier race)? */
++static bool xmm_main_present(struct xmm7160 *xmm)
++{
++	struct usb_hcd *hcd;
++	struct usb_device *child;
++
++	if (!xmm->usb_host || !xmm->usb_host->driver)
++		return false;
++	hcd = dev_get_drvdata(xmm->usb_host);
++	if (!hcd || !hcd->self.root_hub)
++		return false;
++	child = usb_hub_find_child(hcd->self.root_hub, xmm->port);
++	return child && xmm_is_main(child);
++}
++
++static void xmm_port_off(struct xmm7160 *xmm);
++static void xmm_link_cycle(struct xmm7160 *xmm);
++
++static ssize_t link_down_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct xmm7160 *xmm = dev_get_drvdata(dev);
++
++	mutex_lock(&xmm->lock);
++	if (xmm->powered)
++		xmm_link_cycle(xmm);
++	mutex_unlock(&xmm->lock);
++	return count;
++}
++static DEVICE_ATTR_WO(link_down);
++
++static struct attribute *xmm7160_attrs[] = {
++	&dev_attr_link_down.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(xmm7160);
++
++/*
++ * Stock cbd "EHCI off-on for re-enumeration" (with link_pm L3->L0): called
++ * with the lock held, while the CP is up and about to switch USB stacks.
++ */
++static void xmm_link_cycle(struct xmm7160 *xmm)
++{
++	int i;
++
++	gpiod_set_value_cansleep(xmm->link_active, 0);
++	xmm_port_off(xmm);
++	xmm_usb_host(xmm, false);
++	/* stock: 16 x 500 ms for the CP to assert HOST_WAKEUP */
++	for (i = 0; i < 80 && gpiod_get_value_cansleep(xmm->host_wake); i++)
++		msleep(100);
++	xmm_usb_host(xmm, true);
++	msleep(100);
++	if (gpiod_get_value_cansleep(xmm->host_wake)) {
++		gpiod_set_value_cansleep(xmm->slave_wake, 1);
++		msleep(20);
++	}
++	gpiod_set_value_cansleep(xmm->link_active, 1);
++	dev_info(xmm->dev, "link cycled (host wake %d, slave wake %d)\n",
++		 gpiod_get_value_cansleep(xmm->host_wake),
++		 gpiod_get_value_cansleep(xmm->slave_wake));
++}
++
++
++/* ------------------------------------------------------------------------ */
++/*
++ * IPC link: stock modem_v2 "if_usb" equivalent for the main firmware
++ * (1519:0443 / 8087:0940). The CP runs HSIC L2 with the HOST_WAKEUP /
++ * SLAVE_WAKEUP handshake and has no USB remote wakeup, so cdc_acm (which
++ * needs remote wakeup to autosuspend and only polls while a tty is open)
++ * cannot drive it. SIPC5 runs on ACM0 (interfaces 0/1); the HAL uses
++ * /dev/xmm_ipc. All interfaces are claimed so no other driver touches them.
++ */
++#define XMM_IPC_ACMS		3	/* stock: ACM0 FMT, ACM1 RAW, ACM2 RFS */
++#define XMM_IPC_RX_URBS		2	/* per ACM */
++#define XMM_IPC_RX_SIZE		0x4000
++#define XMM_IPC_FIFO		0x20000
++#define XMM_SIPC_CH_FMT		235
++#define XMM_SIPC_CH_RFS		245
++
++struct xmm_ipc_acm {
++	unsigned int in_pipe, out_pipe;
++	struct urb *rx[XMM_IPC_RX_URBS];
++	struct urb *intr;
++	u8 *intr_buf;
++};
++
++struct xmm_ipc {
++	struct usb_device *udev;
++	struct usb_interface *ctrl;
++	struct xmm_ipc_acm acm[XMM_IPC_ACMS];
++	int nacm;
++	struct usb_anchor rx_anchor;
++	struct delayed_work pm_start;
++	unsigned int rx_logged;
++	unsigned long up_at;
++	bool started;		/* stock start_ipc: 'a' sent on the FMT pipe */
++	bool suspended;
++	bool gone;
++};
++
++static int tx_acm = -1;	/* debug: force the TX ACM, raw (no SIPC5 fixups) */
++module_param(tx_acm, int, 0644);
++static int tx_hold_ms;
++module_param(tx_hold_ms, int, 0644);
++
++static DEFINE_MUTEX(xmm_ipc_lock);		/* xmm_ipc pointer, TX */
++static struct xmm_ipc *xmm_ipc;
++static DEFINE_KFIFO(xmm_ipc_fifo, u8, XMM_IPC_FIFO);
++static DEFINE_SPINLOCK(xmm_ipc_fifo_lock);
++static DECLARE_WAIT_QUEUE_HEAD(xmm_ipc_wait);
++
++static void xmm_ipc_rx_complete(struct urb *urb)
++{
++	struct xmm_ipc *ipc = urb->context;
++
++	switch (urb->status) {
++	case 0:
++		if (urb->actual_length) {
++			unsigned int n;
++
++			if (ipc->rx_logged < 40) {
++				ipc->rx_logged++;
++				dev_info(&ipc->udev->dev, "IPC rx ep%d %u: %*ph\n",
++					 usb_pipeendpoint(urb->pipe), urb->actual_length,
++					 min_t(int, urb->actual_length, 16),
++					 urb->transfer_buffer);
++			}
++			n = kfifo_in_spinlocked(&xmm_ipc_fifo,
++					urb->transfer_buffer, urb->actual_length,
++					&xmm_ipc_fifo_lock);
++			if (n < urb->actual_length)
++				dev_warn_ratelimited(&ipc->udev->dev, "IPC rx overflow\n");
++			wake_up_interruptible(&xmm_ipc_wait);
++		}
++		else
++			dev_info_ratelimited(&ipc->udev->dev, "IPC rx ep%d ZLP\n",
++					     usb_pipeendpoint(urb->pipe));
++		usb_mark_last_busy(ipc->udev);
++		break;
++	case -ENOENT:
++	case -ECONNRESET:
++	case -ESHUTDOWN:
++	case -EPERM:
++		return;
++	default:
++		dev_info_ratelimited(&ipc->udev->dev, "IPC rx ep%d status %d len %u\n", usb_pipeendpoint(urb->pipe), urb->status, urb->actual_length);
++		break;
++	}
++	if (ipc->suspended || ipc->gone)
++		return;
++	usb_anchor_urb(urb, &ipc->rx_anchor);
++	if (usb_submit_urb(urb, GFP_ATOMIC))
++		usb_unanchor_urb(urb);
++}
++
++static void xmm_ipc_intr_complete(struct urb *urb)
++{
++	struct xmm_ipc *ipc = urb->context;
++
++	if (!urb->status)
++		dev_info_ratelimited(&ipc->udev->dev, "IPC intr ep%d: %*ph\n",
++				     usb_pipeendpoint(urb->pipe),
++				     min_t(int, urb->actual_length, 16),
++				     urb->transfer_buffer);
++	if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
++	    urb->status == -ESHUTDOWN || ipc->suspended || ipc->gone)
++		return;
++	usb_submit_urb(urb, GFP_ATOMIC);	/* CDC notifications: ignored */
++}
++
++/* CDC SET_CONTROL_LINE_STATE DTR|RTS on each ACM control interface */
++static void xmm_ipc_set_dtr(struct xmm_ipc *ipc)
++{
++	int a, ret;
++
++	for (a = 0; a < ipc->nacm; a++) {
++		ret = usb_control_msg(ipc->udev, usb_sndctrlpipe(ipc->udev, 0),
++				      0x22, USB_TYPE_CLASS | USB_RECIP_INTERFACE,
++				      3, a * 2, NULL, 0, 1000);
++		if (ret < 0)
++			dev_info(&ipc->udev->dev, "IPC DTR acm%d: %d\n", a, ret);
++	}
++}
++
++static int xmm_ipc_start_rx(struct xmm_ipc *ipc, gfp_t gfp)
++{
++	int a, i, ret = 0;
++
++	for (a = 0; a < ipc->nacm; a++) {
++		struct xmm_ipc_acm *acm = &ipc->acm[a];
++
++		for (i = 0; i < XMM_IPC_RX_URBS; i++) {
++			usb_anchor_urb(acm->rx[i], &ipc->rx_anchor);
++			ret = usb_submit_urb(acm->rx[i], gfp);
++			if (ret) {
++				usb_unanchor_urb(acm->rx[i]);
++				return ret;
++			}
++		}
++		if (acm->intr)
++			usb_submit_urb(acm->intr, gfp);
++	}
++	return ret;
++}
++
++static void xmm_ipc_stop_rx(struct xmm_ipc *ipc)
++{
++	int a;
++
++	usb_kill_anchored_urbs(&ipc->rx_anchor);
++	for (a = 0; a < ipc->nacm; a++)
++		if (ipc->acm[a].intr)
++			usb_kill_urb(ipc->acm[a].intr);
++}
++
++/* AP-initiated L2 -> L0: SLAVE_WAKEUP, wait for the CP's HOST_WAKEUP */
++static void xmm_ipc_wake_cp(void)
++{
++	struct xmm7160 *xmm = xmm_global;
++	int i;
++
++	if (!xmm || !gpiod_get_value_cansleep(xmm->host_wake))
++		return;			/* CP already awake (HOST_WAKEUP low) */
++	if (gpiod_get_value_cansleep(xmm->slave_wake)) {
++		gpiod_set_value_cansleep(xmm->slave_wake, 0);
++		msleep(20);
++	}
++	gpiod_set_value_cansleep(xmm->slave_wake, 1);
++	for (i = 0; i < 20 && gpiod_get_value_cansleep(xmm->host_wake); i++)
++		usleep_range(5000, 6000);
++	if (gpiod_get_value_cansleep(xmm->host_wake))
++		dev_warn(xmm->dev, "CP did not answer SLAVE_WAKEUP\n");
++}
++
++/*
++ * The CP enters HSIC L2 by itself (HOST_WAKEUP released) and then only talks
++ * after a USB suspend/resume: force a runtime suspend now, the next resume
++ * (SLAVE_WAKEUP handshake or HOST_WAKEUP) brings the link back.
++ */
++static int xmm_ipc_resync(struct xmm_ipc *ipc)
++{
++	struct device *dev = &ipc->udev->dev;
++	int ret, i;
++
++	ret = pm_runtime_suspend(dev);
++	if (ret < 0) {
++		dev_info(dev, "IPC resync: suspend %d (usage %d, kids %d, req %d/%d, status %d)\n",
++			 ret, atomic_read(&dev->power.usage_count),
++			 atomic_read(&dev->power.child_count),
++			 dev->power.request_pending, dev->power.request,
++			 dev->power.runtime_status);
++		/* let the autosuspend timer do it */
++		for (i = 0; i < 30 && !ipc->suspended; i++)
++			msleep(20);
++		ret = ipc->suspended ? 0 : -EBUSY;
++	}
++	return ret;
++}
++
++static ssize_t xmm_ipc_read(struct file *f, char __user *buf, size_t len,
++			    loff_t *pos)
++{
++	unsigned int copied;
++	int ret;
++
++	if (kfifo_is_empty(&xmm_ipc_fifo)) {
++		if (f->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(xmm_ipc_wait,
++				!kfifo_is_empty(&xmm_ipc_fifo) || !READ_ONCE(xmm_ipc));
++		if (ret)
++			return ret;
++		if (kfifo_is_empty(&xmm_ipc_fifo))
++			return -ENODEV;
++	}
++	ret = kfifo_to_user(&xmm_ipc_fifo, buf, len, &copied);
++	return ret ? ret : copied;
++}
++
++static ssize_t xmm_ipc_write(struct file *f, const char __user *buf,
++			     size_t len, loff_t *pos)
++{
++	size_t count = len;
++	struct xmm_ipc *ipc;
++	unsigned int pipe;
++	u8 *data;
++	int actual = 0, ret, tries, a;
++
++	data = memdup_user(buf, len);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++	mutex_lock(&xmm_ipc_lock);
++	ipc = xmm_ipc;
++	if (!ipc) {
++		ret = -ENODEV;
++		goto out;
++	}
++	/*
++	 * Stock HSIC link is not "aligned": no SIPC5 padding. Strip the pad
++	 * bit and bytes (4-byte header: cfg, ch, len16; ext header untouched).
++	 */
++	if (tx_acm < 0 && len >= 4 && (data[0] & 0xf8) == 0xf8 && (data[0] & 0x04) &&
++	    !(data[0] & 0x02)) {
++		size_t flen = data[2] | (data[3] << 8);
++
++		if (flen >= 4 && flen <= len) {
++			data[0] &= ~0x04;
++			len = flen;
++		}
++	}
++	/* stock SIPC5: ACM0 carries IPC/RFS/RAW, ACM1 silent logging */
++	a = 0;
++	if (tx_acm >= 0)
++		a = tx_acm;
++	if (a >= ipc->nacm)
++		a = 0;
++	pipe = ipc->acm[a].out_pipe;
++	/* test: the CP resets when it gets FMT right after enumeration */
++	if (time_before(jiffies, ipc->up_at + msecs_to_jiffies(tx_hold_ms))) {
++		unsigned long t = ipc->up_at + msecs_to_jiffies(tx_hold_ms) - jiffies;
++
++		mutex_unlock(&xmm_ipc_lock);
++		schedule_timeout_uninterruptible(t);
++		mutex_lock(&xmm_ipc_lock);
++		if (ipc != xmm_ipc) {
++			ret = -ENODEV;
++			goto out;
++		}
++	}
++	for (tries = 0; tries < 4; tries++) {
++		if (ipc->suspended)
++			xmm_ipc_wake_cp();
++		ret = usb_autopm_get_interface(ipc->ctrl);
++		if (ret)
++			break;
++		if (!ipc->started) {
++			int n = 0;
++
++			/* stock usb_init_communication(): ASCII 'a' starts IPC */
++			ret = usb_bulk_msg(ipc->udev, ipc->acm[0].out_pipe, "a", 1, &n, 1000);
++			dev_info(&ipc->udev->dev, "IPC start ('a'): %d\n", ret);
++			if (!ret)
++				ipc->started = true;
++		}
++		ret = usb_bulk_msg(ipc->udev, pipe, data, len, &actual, 1000);
++		if (!ret && len && !(len % 512))
++			usb_bulk_msg(ipc->udev, pipe, NULL, 0, NULL, 1000);
++		usb_mark_last_busy(ipc->udev);
++		usb_autopm_put_interface(ipc->ctrl);
++		dev_info(&ipc->udev->dev, "IPC tx acm%d len %zu ret %d act %d: %*ph\n",
++			 a, len, ret, actual, (int)min_t(size_t, len, 16), data);
++		if (ret != -EPROTO && ret != -ETIMEDOUT && ret != -EILSEQ)
++			break;
++		/* CP in L2 while the host was active: suspend, then retry */
++		xmm_ipc_resync(ipc);
++	}
++out:
++	mutex_unlock(&xmm_ipc_lock);
++	kfree(data);
++	return ret ? ret : (actual == len ? count : actual);
++}
++
++static __poll_t xmm_ipc_poll(struct file *f, struct poll_table_struct *wait)
++{
++	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
++
++	poll_wait(f, &xmm_ipc_wait, wait);
++	if (!kfifo_is_empty(&xmm_ipc_fifo))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (!READ_ONCE(xmm_ipc))
++		mask |= EPOLLHUP;
++	return mask;
++}
++
++static int xmm_ipc_open(struct inode *inode, struct file *f)
++{
++	if (!READ_ONCE(xmm_ipc))
++		return -ENODEV;
++	kfifo_reset(&xmm_ipc_fifo);
++	return nonseekable_open(inode, f);
++}
++
++static const struct file_operations xmm_ipc_fops = {
++	.owner		= THIS_MODULE,
++	.open		= xmm_ipc_open,
++	.read		= xmm_ipc_read,
++	.write		= xmm_ipc_write,
++	.poll		= xmm_ipc_poll,
++};
++
++static struct miscdevice xmm_ipc_misc = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "xmm_ipc",
++	.fops	= &xmm_ipc_fops,
++	.mode	= 0660,
++};
++
++static struct usb_driver xmm_ipc_driver;
++
++static void xmm_ipc_free(struct xmm_ipc *ipc)
++{
++	int a, i;
++
++	for (a = 0; a < XMM_IPC_ACMS; a++) {
++		for (i = 0; i < XMM_IPC_RX_URBS; i++)
++			usb_free_urb(ipc->acm[a].rx[i]);
++		usb_free_urb(ipc->acm[a].intr);
++		kfree(ipc->acm[a].intr_buf);
++	}
++	kfree(ipc);
++}
++
++/* stock link_pm: runtime PM allowed 500 ms after the main channel probe */
++static void xmm_ipc_pm_start(struct work_struct *work)
++{
++	struct xmm_ipc *ipc = container_of(work, struct xmm_ipc, pm_start.work);
++
++	pm_runtime_set_autosuspend_delay(&ipc->udev->dev, 500);
++	usb_enable_autosuspend(ipc->udev);
++	dev_info(&ipc->udev->dev, "IPC runtime PM on\n");
++}
++
++static int xmm_ipc_setup_acm(struct xmm_ipc *ipc, struct xmm_ipc_acm *acm,
++			     int ctrl_if)
++{
++	struct usb_device *udev = ipc->udev;
++	struct usb_interface *ctrl = usb_ifnum_to_if(udev, ctrl_if);
++	struct usb_interface *data = usb_ifnum_to_if(udev, ctrl_if + 1);
++	struct usb_endpoint_descriptor *in, *out, *irq;
++	int i, ret;
++
++	if (!ctrl || !data)
++		return -ENODEV;
++	ret = usb_find_common_endpoints(data->cur_altsetting, &in, &out, NULL, NULL);
++	if (ret)
++		return ret;
++	acm->in_pipe = usb_rcvbulkpipe(udev, usb_endpoint_num(in));
++	acm->out_pipe = usb_sndbulkpipe(udev, usb_endpoint_num(out));
++	for (i = 0; i < XMM_IPC_RX_URBS; i++) {
++		void *buf = kmalloc(XMM_IPC_RX_SIZE, GFP_KERNEL);
++
++		acm->rx[i] = usb_alloc_urb(0, GFP_KERNEL);
++		if (!buf || !acm->rx[i]) {
++			kfree(buf);
++			return -ENOMEM;
++		}
++		usb_fill_bulk_urb(acm->rx[i], udev, acm->in_pipe, buf,
++				  XMM_IPC_RX_SIZE, xmm_ipc_rx_complete, ipc);
++		acm->rx[i]->transfer_flags |= URB_FREE_BUFFER;
++	}
++	if (!usb_find_int_in_endpoint(ctrl->cur_altsetting, &irq)) {
++		acm->intr_buf = kmalloc(usb_endpoint_maxp(irq), GFP_KERNEL);
++		acm->intr = usb_alloc_urb(0, GFP_KERNEL);
++		if (!acm->intr_buf || !acm->intr)
++			return -ENOMEM;
++		usb_fill_int_urb(acm->intr, udev,
++				 usb_rcvintpipe(udev, usb_endpoint_num(irq)),
++				 acm->intr_buf, usb_endpoint_maxp(irq),
++				 xmm_ipc_intr_complete, ipc, irq->bInterval);
++	}
++	return 0;
++}
++
++static int xmm_ipc_probe(struct usb_interface *intf, const struct usb_device_id *id)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++	struct usb_host_config *cfg = udev->actconfig;
++	struct xmm_ipc *ipc;
++	int i, ret;
++
++	/* bound on interface 0 (ACM0 control); claim everything else */
++	if (intf->cur_altsetting->desc.bInterfaceNumber != 0)
++		return -ENODEV;
++	ipc = kzalloc(sizeof(*ipc), GFP_KERNEL);
++	if (!ipc)
++		return -ENOMEM;
++	ipc->udev = udev;
++	ipc->ctrl = intf;
++	init_usb_anchor(&ipc->rx_anchor);
++	INIT_DELAYED_WORK(&ipc->pm_start, xmm_ipc_pm_start);
++	ipc->up_at = jiffies;
++	/* 1519:0443 has 3 ACMs, 8087:0940 has 2 */
++	for (i = 0; i < XMM_IPC_ACMS; i++) {
++		ret = xmm_ipc_setup_acm(ipc, &ipc->acm[i], i * 2);
++		if (ret)
++			break;
++		ipc->nacm++;
++	}
++	if (!ipc->nacm) {
++		xmm_ipc_free(ipc);
++		return ret ? ret : -ENODEV;
++	}
++	for (i = 1; cfg && i < cfg->desc.bNumInterfaces; i++) {
++		struct usb_interface *other = usb_ifnum_to_if(udev, i);
++
++		if (other && !usb_interface_claimed(other))
++			usb_driver_claim_interface(&xmm_ipc_driver, other, NULL);
++	}
++	usb_set_intfdata(intf, ipc);
++	xmm_ipc_set_dtr(ipc);
++	ret = xmm_ipc_start_rx(ipc, GFP_KERNEL);
++	if (ret)
++		dev_err(&intf->dev, "IPC rx submit: %d\n", ret);
++	kfifo_reset(&xmm_ipc_fifo);
++	mutex_lock(&xmm_ipc_lock);
++	xmm_ipc = ipc;
++	mutex_unlock(&xmm_ipc_lock);
++	schedule_delayed_work(&ipc->pm_start, msecs_to_jiffies(500));
++	dev_info(&intf->dev, "XMM7160 IPC link up (%d ACM)\n", ipc->nacm);
++	return 0;
++}
++
++static void xmm_ipc_disconnect(struct usb_interface *intf)
++{
++	struct xmm_ipc *ipc = usb_get_intfdata(intf);
++
++	if (!ipc)
++		return;			/* one of the claimed interfaces */
++	usb_set_intfdata(intf, NULL);
++	cancel_delayed_work_sync(&ipc->pm_start);
++	mutex_lock(&xmm_ipc_lock);
++	ipc->gone = true;
++	xmm_ipc = NULL;
++	mutex_unlock(&xmm_ipc_lock);
++	wake_up_interruptible(&xmm_ipc_wait);
++	xmm_ipc_stop_rx(ipc);
++	xmm_ipc_free(ipc);
++}
++
++static int xmm_ipc_suspend(struct usb_interface *intf, pm_message_t msg)
++{
++	struct xmm_ipc *ipc = usb_get_intfdata(intf);
++
++	if (!ipc)
++		return 0;
++	ipc->suspended = true;
++	xmm_ipc_stop_rx(ipc);
++	dev_info(&intf->dev, "IPC suspend (%d)\n", msg.event);
++	return 0;
++}
++
++static int xmm_ipc_resume(struct usb_interface *intf)
++{
++	struct xmm_ipc *ipc = usb_get_intfdata(intf);
++
++	if (!ipc)
++		return 0;
++	ipc->suspended = false;
++	dev_info(&intf->dev, "IPC resume\n");
++	return xmm_ipc_start_rx(ipc, GFP_NOIO);
++}
++
++/* CP-initiated L2 -> L0 (HOST_WAKEUP asserted) */
++static void xmm_ipc_cp_wake(void)
++{
++	struct xmm_ipc *ipc;
++
++	mutex_lock(&xmm_ipc_lock);
++	ipc = xmm_ipc;
++	if (ipc && ipc->suspended && !usb_autopm_get_interface(ipc->ctrl)) {
++		usb_mark_last_busy(ipc->udev);
++		usb_autopm_put_interface(ipc->ctrl);
++	}
++	mutex_unlock(&xmm_ipc_lock);
++}
++
++static const struct usb_device_id xmm_ipc_ids[] = {
++	{ USB_DEVICE_INTERFACE_NUMBER(0x1519, 0x0443, 0) },
++	{ USB_DEVICE_INTERFACE_NUMBER(0x8087, 0x0940, 0) },
++	{ }
++};
++MODULE_DEVICE_TABLE(usb, xmm_ipc_ids);
++
++static struct usb_driver xmm_ipc_driver = {
++	.name			= "xmm7160-ipc",
++	.id_table		= xmm_ipc_ids,
++	.probe			= xmm_ipc_probe,
++	.disconnect		= xmm_ipc_disconnect,
++	.suspend		= xmm_ipc_suspend,
++	.resume			= xmm_ipc_resume,
++	.reset_resume		= xmm_ipc_resume,
++	.supports_autosuspend	= 1,
++};
++/* ------------------------------------------------------------------------ */
++
+ /*
+- * When the CP switches USB stacks (PSI, EBL, main firmware) it drops
+- * HOST_WAKEUP; the AP disconnects HSIC and deasserts ACTIVE_STATE, waits for
+- * HOST_WAKEUP to rise and reconnects (stock cbd "EHCI off-on for
+- * re-enumeration").
++ * Stock link PM (link_pm_hsic_xmm626x + cbd): HOST_WAKEUP is active low.
++ * After HW_RESET the CP deasserts it (AP drops ACTIVE_STATE), then asserts
++ * it to ask for the host (AP raises ACTIVE_STATE) and connects on HSIC.
++ * An asserted HOST_WAKEUP also acks a pending SLAVE_WAKEUP. The EHCI stays
++ * bound throughout, like on stock.
+  */
+ static void xmm_link_work(struct work_struct *work)
+ {
+ 	struct xmm7160 *xmm = container_of(work, struct xmm7160, link_work);
+-	int wake;
++	bool asserted;
+ 
+ 	mutex_lock(&xmm->lock);
+ 	if (!xmm->powered)
+ 		goto out;
+-	wake = gpiod_get_value_cansleep(xmm->host_wake);
+-	if (!wake) {
+-		dev_info(xmm->dev, "CP requests re-enumeration\n");
+-		gpiod_set_value_cansleep(xmm->link_active, 0);
+-		xmm_phy(xmm, false);
+-		xmm_usb_host(xmm, false);
+-	} else {
+-		xmm_phy(xmm, true);
+-		xmm_usb_host(xmm, true);
+-		gpiod_set_value_cansleep(xmm->link_active, 1);
+-		dev_info(xmm->dev, "HSIC reconnected\n");
++	asserted = !gpiod_get_value_cansleep(xmm->host_wake);
++	dev_info(xmm->dev, "host wake %d\n", !asserted);
++	if (xmm_main_present(xmm)) {
++		/* stock link_pm: CP release acks SLAVE_WAKEUP; assert = CP resume */
++		if (!asserted)
++			gpiod_set_value_cansleep(xmm->slave_wake, 0);
++		else if (!gpiod_get_value_cansleep(xmm->slave_wake))
++			xmm_ipc_cp_wake();
++	} else if (asserted) {
++		if (!gpiod_get_value_cansleep(xmm->link_active)) {
++			gpiod_set_value_cansleep(xmm->link_active, 1);
++			dev_info(xmm->dev, "host wake asserted: host active\n");
++		}
++	} else if (gpiod_get_value_cansleep(xmm->link_active)) {
++		/* boot stages: the CP switches USB stacks */
++		dev_info(xmm->dev, "host wake released\n");
++		xmm_link_cycle(xmm);
+ 	}
+ out:
+ 	mutex_unlock(&xmm->lock);
+@@ -212,12 +890,21 @@ static int xmm_usb_notify(struct notifier_block *nb, unsigned long action,
+ 	    udev->bus->controller == xmm->usb_host)
+ 		usb_disable_autosuspend(udev);
+ 
+-	if (action == USB_DEVICE_ADD &&
++	if (action == USB_DEVICE_ADD && !xmm_is_main(udev) &&
+ 	    le16_to_cpu(udev->descriptor.idVendor) == XMM_VID_INTEL) {
+ 		usb_disable_autosuspend(udev);
+ 		dev_info(&udev->dev, "XMM7160 %04x enumerated\n",
+ 			 le16_to_cpu(udev->descriptor.idProduct));
+ 	}
++	/* main firmware: 1519:0443 (3 ACM + 4 NCM) or 8087:0940 */
++	if (xmm_is_main(udev)) {
++		if (action == USB_DEVICE_ADD) {
++			xmm->main_up = true;
++			dev_info(xmm->dev, "main firmware up\n");
++		} else if (action == USB_DEVICE_REMOVE) {
++			xmm->main_up = false;
++		}
++	}
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -235,6 +922,21 @@ static int xmm7160_probe(struct platform_device *pdev)
+ 	INIT_WORK(&xmm->link_work, xmm_link_work);
+ 	platform_set_drvdata(pdev, xmm);
+ 
++	xmm->host_bound = jiffies - 3 * HZ;
++	xmm->port = 2;
++	of_property_read_u32(dev->of_node, "usb-port", &xmm->port);
++
++	/*
++	 * 32.768 kHz sleep clock from the AP PMIC (S2MPS11 32KHZ_CP): the boot
++	 * ROM, PSI and EBL run without it, the main firmware does not start.
++	 */
++	{
++		struct clk *sleep = devm_clk_get_optional_enabled(dev, "sleep");
++
++		if (IS_ERR(sleep))
++			return dev_err_probe(dev, PTR_ERR(sleep), "sleep clock\n");
++	}
++
+ 	xmm->vbat = devm_regulator_get(dev, "vbat");
+ 	if (IS_ERR(xmm->vbat))
+ 		return dev_err_probe(dev, PTR_ERR(xmm->vbat), "vbat supply\n");
+@@ -252,6 +954,9 @@ static int xmm7160_probe(struct platform_device *pdev)
+ 	GET(slave_wake, "slave-wake", GPIOD_OUT_LOW);
+ 	GET(host_wake, "host-wake", GPIOD_IN);
+ 	GET(phone_active, "phone-active", GPIOD_IN);
++	GET(cp_dump_int, "cp-dump-int", GPIOD_IN);
++	GET(ap_dump_int, "ap-dump-int", GPIOD_OUT_LOW);
++	GET(suspend_req, "suspend-req", GPIOD_OUT_LOW);
+ #undef GET
+ 	if (!xmm->cp_on || !xmm->cp_reset || !xmm->host_wake)
+ 		return dev_err_probe(dev, -EINVAL, "cp-on, cp-reset and host-wake are required\n");
+@@ -262,6 +967,18 @@ static int xmm7160_probe(struct platform_device *pdev)
+ 	ret = phy_init(xmm->hsic_phy);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "HSIC PHY init\n");
++	/*
++	 * Hold the HSIC PHY powered for good: the EHCI is its only other
++	 * user, and an EHCI unbind powering it down (SIDDQ/force sleep) leaves
++	 * HSIC unable to see any later connect. Taken after the EHCI has it,
++	 * this does not re-run the power-on (which resets the host link).
++	 */
++	if (xmm->hsic_phy) {
++		ret = phy_power_on(xmm->hsic_phy);
++		if (ret)
++			return dev_err_probe(dev, ret, "HSIC PHY power\n");
++		xmm->phy_on = true;
++	}
+ 
+ 	{
+ 		struct device_node *np = of_parse_phandle(dev->of_node,
+@@ -281,15 +998,25 @@ static int xmm7160_probe(struct platform_device *pdev)
+ 	irq = gpiod_to_irq(xmm->host_wake);
+ 	if (irq < 0)
+ 		return dev_err_probe(dev, irq, "host-wake IRQ\n");
+-	ret = devm_request_irq(dev, irq, xmm_host_wake_irq,
+-			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+-			       "xmm7160-host-wake", xmm);
++	xmm->irq = irq;
++	ret = request_irq(irq, xmm_host_wake_irq,
++			  IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			  "xmm7160-host-wake", xmm);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "request host-wake IRQ\n");
++	xmm->irq_on = true;
+ 
+ 	xmm->usb_nb.notifier_call = xmm_usb_notify;
+ 	usb_register_notify(&xmm->usb_nb);
+ 
++	xmm_global = xmm;
++	ret = misc_register(&xmm_ipc_misc);
++	if (ret)
++		dev_err(dev, "xmm_ipc misc device: %d\n", ret);
++	ret = usb_register(&xmm_ipc_driver);
++	if (ret)
++		dev_err(dev, "IPC USB driver: %d\n", ret);
++
+ 	/* Starts blocked: the radio HAL powers the modem when it boots it. */
+ 	xmm->rfkill = rfkill_alloc("xmm7160", dev, RFKILL_TYPE_WWAN,
+ 				   &xmm_rfkill_ops, xmm);
+@@ -307,6 +1034,7 @@ static int xmm7160_probe(struct platform_device *pdev)
+ 
+ err_notify:
+ 	usb_unregister_notify(&xmm->usb_nb);
++	free_irq(xmm->irq, xmm);
+ 	return dev_err_probe(dev, ret, "rfkill\n");
+ }
+ 
+@@ -316,7 +1044,12 @@ static void xmm7160_remove(struct platform_device *pdev)
+ 
+ 	rfkill_unregister(xmm->rfkill);
+ 	rfkill_destroy(xmm->rfkill);
++	usb_deregister(&xmm_ipc_driver);
++	misc_deregister(&xmm_ipc_misc);
++	xmm_global = NULL;
+ 	usb_unregister_notify(&xmm->usb_nb);
++	if (xmm->irq_on)
++		free_irq(xmm->irq, xmm);
+ 	cancel_work_sync(&xmm->link_work);
+ 	mutex_lock(&xmm->lock);
+ 	if (xmm->powered)
+@@ -330,10 +1063,25 @@ static void xmm7160_shutdown(struct platform_device *pdev)
+ {
+ 	struct xmm7160 *xmm = platform_get_drvdata(pdev);
+ 
++	/*
++	 * The CP runs from the battery on its own and survives an AP
++	 * shutdown/reboot; a CP left running breaks USB in sboot download
++	 * mode. Always hold it in reset here, whatever we think its state is,
++	 * and don't touch the USB host while the system goes down.
++	 */
+ 	mutex_lock(&xmm->lock);
+ 	if (xmm->powered)
+-		xmm_power_off(xmm);
++		xmm_port_off(xmm);
++	gpiod_set_value_cansleep(xmm->link_active, 0);
++	gpiod_set_value_cansleep(xmm->slave_wake, 0);
++	gpiod_set_value_cansleep(xmm->pda_active, 0);
++	gpiod_set_value_cansleep(xmm->cp_on, 0);
++	gpiod_set_value_cansleep(xmm->reset_req, 0);
++	gpiod_set_value_cansleep(xmm->cp_reset, 0);
++	msleep(100);
++	xmm->powered = false;
+ 	mutex_unlock(&xmm->lock);
++	dev_info(xmm->dev, "CP held in reset for shutdown\n");
+ }
+ 
+ static const struct of_device_id xmm7160_of_match[] = {
+@@ -346,6 +1094,7 @@ static struct platform_driver xmm7160_driver = {
+ 	.driver = {
+ 		.name = "baseband-xmm7160",
+ 		.of_match_table = xmm7160_of_match,
++		.dev_groups = xmm7160_groups,
+ 	},
+ 	.probe = xmm7160_probe,
+ 	.remove = xmm7160_remove,
+diff --git a/drivers/usb/class/cdc-acm.c b/drivers/usb/class/cdc-acm.c
+index 990482982..485686239 100644
+--- a/drivers/usb/class/cdc-acm.c
++++ b/drivers/usb/class/cdc-acm.c
+@@ -1983,6 +1983,14 @@ static const struct usb_device_id acm_ids[] = {
+ 
+ 	/* NOTE: non-Nokia COMM/ACM/0xff is likely MSFT RNDIS... NOT a modem! */
+ 
++	/* Intel XMM7160 main firmware: driven by baseband-xmm7160 (HSIC link PM) */
++	{ USB_DEVICE(0x1519, 0x0443),
++	.driver_info = IGNORE_DEVICE,
++	},
++	{ USB_DEVICE(0x8087, 0x0940),
++	.driver_info = IGNORE_DEVICE,
++	},
++
+ #if IS_ENABLED(CONFIG_INPUT_IMS_PCU)
+ 	{ USB_DEVICE(0x04d8, 0x0082),	/* Application mode */
+ 	.driver_info = IGNORE_DEVICE,
+-- 
+2.53.0
+

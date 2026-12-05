@@ -1,7 +1,7 @@
 From 4cf62d2ba7a96a61b061f5f9f11933c3bd67f2ed Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 23:32:25 +0100
-Subject: [PATCH 30/47] ARM: dts: exynos5420-galaxy-tab-pro: restore all GPU
+Subject: [PATCH 30/55] ARM: dts: exynos5420-galaxy-tab-pro: restore all GPU
  OPPs
 
 Drop the debugging override that pinned the Mali-T628 to 350 MHz. The
@@ -36,3 +36,6 @@ index b6855d5b2..1919c4f87 100644
  &gpu_thermal {
  	/delete-node/trips;
  	trips {
+-- 
+2.53.0
+

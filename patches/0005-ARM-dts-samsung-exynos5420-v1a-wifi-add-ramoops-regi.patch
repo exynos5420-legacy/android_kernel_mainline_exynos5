@@ -1,7 +1,7 @@
 From 59ca2ebcf6eb811f7c1efbb1f3100a144ad26413 Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Tue, 1 Dec 2026 12:17:01 +0100
-Subject: [PATCH 05/47] ARM: dts: samsung: exynos5420-v1a-wifi: add ramoops
+Subject: [PATCH 05/55] ARM: dts: samsung: exynos5420-v1a-wifi: add ramoops
  region
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -41,3 +41,6 @@ index 20fd668f7..b24e067e1 100644
  	i2c_backlight: i2c-24 {
  		compatible = "i2c-gpio";
  		pinctrl-names = "default";
+-- 
+2.53.0
+

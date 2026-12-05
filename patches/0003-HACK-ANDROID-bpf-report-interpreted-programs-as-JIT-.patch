@@ -1,7 +1,7 @@
 From 1807774180e4a074017f89b8df5eb43fbe869833 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Tue, 1 Dec 2026 03:28:53 +0100
-Subject: [PATCH 03/47] HACK: ANDROID: bpf: report interpreted programs as JIT
+Subject: [PATCH 03/55] HACK: ANDROID: bpf: report interpreted programs as JIT
  compiled
 
 NetBpfLoad (25Q2+) aborts with "Kernel eBPF JIT failure" when
@@ -61,3 +61,6 @@ index 144d8b118..c0e3013c9 100644
  	ulen = info.nr_jited_ksyms;
  	info.nr_jited_ksyms = prog->aux->func_cnt ? : 1;
  	if (ulen) {
+-- 
+2.53.0
+

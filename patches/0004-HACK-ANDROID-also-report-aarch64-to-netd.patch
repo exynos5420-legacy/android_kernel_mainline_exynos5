@@ -1,7 +1,7 @@
 From 5846bbfcfea0bc02eab517b6da995e37c78a414d Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Tue, 1 Dec 2026 03:35:41 +0100
-Subject: [PATCH 04/47] HACK: ANDROID: also report aarch64 to netd
+Subject: [PATCH 04/55] HACK: ANDROID: also report aarch64 to netd
 
 netd's getsockoptTest() (BpfHandler::init) aborts on a native 32-bit
 kernel and is skipped for 32-bit userspace on a 64-bit kernel.  Report
@@ -27,3 +27,6 @@ index 34bb04e4a..2479e2e81 100644
  		static const char fake_machine[] = "aarch64";
  
  		if (copy_to_user(name->machine, fake_machine, sizeof(fake_machine)))
+-- 
+2.53.0
+

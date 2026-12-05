@@ -1,0 +1,112 @@
+From 5ab6bb7ffae7e15855e96fe2da07c470aecb78ef Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:28:13 +0100
+Subject: [PATCH 52/55] misc: vfs61xx: SPI1 from DPLL at 100 MHz, keep PDMA1
+ powered for the TZ
+
+mout_spi1 sat on the 24 MHz XTAL (1.2 MHz bus); reparent to DPLL like
+downstream. Hold PDMA1 runtime-active while the secure world owns SPI1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/misc/vfs61xx.c | 49 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/drivers/misc/vfs61xx.c b/drivers/misc/vfs61xx.c
+index 890d4c673..d8a0d8fda 100644
+--- a/drivers/misc/vfs61xx.c
++++ b/drivers/misc/vfs61xx.c
+@@ -12,6 +12,7 @@
+  * The ioctl numbers follow the downstream vfs61xx driver (magic 'k').
+  */
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/dmaengine.h>
+ #include <linux/fs.h>
+@@ -26,6 +27,7 @@
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/poll.h>
++#include <linux/pm_runtime.h>
+ #include <linux/uaccess.h>
+ 
+ #define VFSSPI_IOCTL_MAGIC			'k'
+@@ -123,6 +125,43 @@ static void vfsspi_reset(struct vfs61xx *vfs)
+ 	usleep_range(5000, 5100);
+ }
+ 
++/*
++ * Downstream (board-universal5420-clock.c) feeds sclk_spi0..2 from DPLL at
++ * 100 MHz. Mainline leaves mout_spi1 on fin_pll (24 MHz) with dout_spi1 /10,
++ * capping the bus at 1.2 MHz, too slow for the secure SPI driver. The mux
++ * and dout_spi1 have no DT ids, so walk up from sclk_spi1.
++ */
++static void vfsspi_clk_setup(struct vfs61xx *vfs)
++{
++	struct clk_hw *gate = __clk_get_hw(vfs->clk_sclk);
++	struct clk_hw *pre = gate ? clk_hw_get_parent(gate) : NULL;
++	struct clk_hw *div = pre ? clk_hw_get_parent(pre) : NULL;
++	struct clk_hw *mux = div ? clk_hw_get_parent(div) : NULL;
++	struct clk *dclk;
++	unsigned int i;
++
++	if (!mux)
++		return;
++	for (i = 0; i < clk_hw_get_num_parents(mux); i++) {
++		struct clk_hw *p = clk_hw_get_parent_by_index(mux, i);
++
++		if (p && !strcmp(clk_hw_get_name(p), "mout_sclk_dpll")) {
++			if (clk_hw_set_parent(mux, p))
++				dev_warn(vfs->dev, "cannot reparent %s\n",
++					 clk_hw_get_name(mux));
++			break;
++		}
++	}
++	dclk = clk_hw_get_clk(div, "vfs61xx");
++	if (!IS_ERR(dclk)) {
++		clk_set_rate(dclk, 100000000);
++		clk_put(dclk);
++	}
++	dev_info(vfs->dev, "%s <- %s, %s %lu Hz\n", clk_hw_get_name(mux),
++		 clk_hw_get_name(clk_hw_get_parent(mux)), clk_hw_get_name(div),
++		 clk_hw_get_rate(div));
++}
++
+ /* Clocks, pins, CS and DMA channels for the secure SPI driver. */
+ static int vfsspi_spi_on(struct vfs61xx *vfs)
+ {
+@@ -148,6 +187,13 @@ static int vfsspi_spi_on(struct vfs61xx *vfs)
+ 	vfs->dma_tx = dma_request_chan(vfs->dev, "tx");
+ 	if (IS_ERR(vfs->dma_tx))
+ 		vfs->dma_tx = NULL;
++	/*
++	 * The secure world drives the PL330 itself. Downstream's channel
++	 * request kept PDMA clocked; mainline pl330 only resumes around its
++	 * own transfers, so hold the controller awake while the TZ owns SPI1.
++	 */
++	if (vfs->dma_tx)
++		pm_runtime_get_sync(vfs->dma_tx->device->dev);
+ 	vfs->spi_on = true;
+ 	return 0;
+ }
+@@ -156,6 +202,8 @@ static void vfsspi_spi_off(struct vfs61xx *vfs)
+ {
+ 	if (!vfs->spi_on)
+ 		return;
++	if (vfs->dma_tx)
++		pm_runtime_put(vfs->dma_tx->device->dev);
+ 	if (vfs->dma_rx)
+ 		dma_release_channel(vfs->dma_rx);
+ 	if (vfs->dma_tx)
+@@ -340,6 +388,7 @@ static int vfs61xx_probe(struct platform_device *pdev)
+ 	vfs->clk_sclk = devm_clk_get(dev, "spi_busclk0");
+ 	if (IS_ERR(vfs->clk_sclk))
+ 		return dev_err_probe(dev, PTR_ERR(vfs->clk_sclk), "spi bus clock\n");
++	vfsspi_clk_setup(vfs);
+ 
+ 	vfs->pinctrl = devm_pinctrl_get(dev);
+ 	if (!IS_ERR(vfs->pinctrl)) {
+-- 
+2.53.0
+
