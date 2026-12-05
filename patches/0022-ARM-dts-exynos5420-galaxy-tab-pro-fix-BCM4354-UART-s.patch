@@ -1,7 +1,7 @@
 From 6820a0f513e9f2efb8b90cc6122bb0a92eb6ddf2 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 00:08:57 +0100
-Subject: [PATCH 22/55] ARM: dts: exynos5420-galaxy-tab-pro: fix BCM4354 UART
+Subject: [PATCH 22/56] ARM: dts: exynos5420-galaxy-tab-pro: fix BCM4354 UART
  speed and host-wake
 
 Without max-speed hci_bcm keeps the UART at 115200 baud, too slow for

@@ -1,7 +1,7 @@
 From c88a940340f3faaf5f9690408904ea704539a66d Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 00:25:11 +0100
-Subject: [PATCH 07/55] ASoC: samsung: add SM-P900 (v1a) WM5102 machine driver
+Subject: [PATCH 07/56] ASoC: samsung: add SM-P900 (v1a) WM5102 machine driver
  and DT
 
 WM5102 on SPI2 (CS GPB1(2), IRQ GPX2(5), /RESET GPJ4(0), LDOENA

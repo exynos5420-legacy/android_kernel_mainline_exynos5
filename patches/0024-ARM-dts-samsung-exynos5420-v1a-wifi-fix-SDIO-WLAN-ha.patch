@@ -1,7 +1,7 @@
 From d3ea2f0c9d526953bc176d3d9ce202bce444737e Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 18:35:10 +0100
-Subject: [PATCH 24/55] ARM: dts: samsung: exynos5420-v1a-wifi: fix SDIO WLAN
+Subject: [PATCH 24/56] ARM: dts: samsung: exynos5420-v1a-wifi: fix SDIO WLAN
  hangs
 
 - mmc_1: fifo-mode (PIO); the IDMAC wedges on brcmfmac CMD53 transfers

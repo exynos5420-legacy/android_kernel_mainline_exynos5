@@ -1,7 +1,7 @@
 From b5925e41fec9e00c0f678200109e6f2ae35f37cc Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 03:55:25 +0100
-Subject: [PATCH 37/55] misc: port the Trustonic MobiCore (t-base-200) driver
+Subject: [PATCH 37/56] misc: port the Trustonic MobiCore (t-base-200) driver
  for Exynos5420
 
 GPLv2 MobiCoreDriver from the downstream Exynos5420 kernel (gud,

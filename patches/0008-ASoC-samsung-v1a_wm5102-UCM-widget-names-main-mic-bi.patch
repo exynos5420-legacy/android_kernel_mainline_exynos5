@@ -1,7 +1,7 @@
 From 6195302df062db7bffc9e4d0d6804d70d2a42a23 Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 00:39:15 +0100
-Subject: [PATCH 08/55] ASoC: samsung: v1a_wm5102: UCM widget names, main mic
+Subject: [PATCH 08/56] ASoC: samsung: v1a_wm5102: UCM widget names, main mic
  bias GPIO
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

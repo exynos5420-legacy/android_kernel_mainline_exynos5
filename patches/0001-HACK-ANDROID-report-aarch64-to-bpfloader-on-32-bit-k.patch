@@ -1,7 +1,7 @@
 From 156d3c8f5aec31eb1958b4ab92a851d9ccad1583 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Mon, 30 Nov 2026 13:49:21 +0100
-Subject: [PATCH 01/55] HACK: ANDROID: report aarch64 to bpfloader on 32-bit
+Subject: [PATCH 01/56] HACK: ANDROID: report aarch64 to bpfloader on 32-bit
  kernels
 
 Port of acroreiser's smdk4412 3.4 hack (2d42be893c71): Android 25Q2+

@@ -1,7 +1,7 @@
 From 102bb8ecbf648e73a2589162c0cff49a7545f4fc Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 19:41:10 +0100
-Subject: [PATCH 25/55] ARM: dts: samsung: exynos5420-v1a-wifi: eMMC power-off
+Subject: [PATCH 25/56] ARM: dts: samsung: exynos5420-v1a-wifi: eMMC power-off
  notify, no sleep
 
 The Samsung BWBC3R eMMC loses the FTL mapping of recently flushed writes

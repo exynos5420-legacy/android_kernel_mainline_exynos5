@@ -1,7 +1,7 @@
 From e12a0466ac5a2370bc1c0f46e3ab259841794e2a Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 05:27:30 +0100
-Subject: [PATCH 15/55] media: s5p-mfc: allow CAPTURE QUERYBUF before
+Subject: [PATCH 15/56] media: s5p-mfc: allow CAPTURE QUERYBUF before
  INIT_BUFFERS with DMABUF
 
 DMABUF capture buffers are registered on first QBUF, so the context is

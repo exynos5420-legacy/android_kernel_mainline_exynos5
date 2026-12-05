@@ -1,7 +1,7 @@
 From 1e2d3bbdc7657a9e9fd6334ce74ce00e622b04e2 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 21:48:26 +0100
-Subject: [PATCH 45/55] ARM: dts: exynos5420-galaxy-tab: S2MPS11 interrupt on
+Subject: [PATCH 45/56] ARM: dts: exynos5420-galaxy-tab: S2MPS11 interrupt on
  GPX3(0)
 
 The PMIC IRQ is IRQ_EINT(24) = GPX3(0) in the vendor kernel and the

@@ -1,7 +1,7 @@
 From 46934e31c4aead3e2f3db5926fb61153574a03a6 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 22:53:33 +0100
-Subject: [PATCH 21/55] Revert "drm/panfrost: only add BOs to the debugfs list
+Subject: [PATCH 21/56] Revert "drm/panfrost: only add BOs to the debugfs list
  after shmem creation succeeded"
 
 This reverts commit d9f75f6ccc4ebadbe39525286b212c936db008ab.

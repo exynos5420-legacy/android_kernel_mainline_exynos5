@@ -1,7 +1,7 @@
 From 7b145cdd83f729f777e73649f56a91cdc6692152 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 01:11:25 +0100
-Subject: [PATCH 47/55] net: usb: xmm7160: drive the HSIC link through the EHCI
+Subject: [PATCH 47/56] net: usb: xmm7160: drive the HSIC link through the EHCI
  controller
 
 The exynos5420 usb2 PHY powers HSIC on the same path as the host port and

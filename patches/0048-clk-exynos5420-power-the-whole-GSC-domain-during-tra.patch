@@ -1,7 +1,7 @@
 From 1485943d9d016ca7bd0eb3a6283e8746ced67b8e Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:13 +0100
-Subject: [PATCH 48/55] clk: exynos5420: power the whole GSC domain during
+Subject: [PATCH 48/56] clk: exynos5420: power the whole GSC domain during
  transitions
 
 Enable all GSCL0/1 IP gates and the aclk333_432_gscl bus gate (sboot leaves

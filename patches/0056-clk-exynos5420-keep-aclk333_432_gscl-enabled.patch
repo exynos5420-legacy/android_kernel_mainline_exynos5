@@ -1,0 +1,35 @@
+From f3d56a9d70770dcd0f2b393a3844b0473930257a Mon Sep 17 00:00:00 2001
+From: j0sh1x <aljoshua.hell@gmail.com>
+Date: Sat, 5 Dec 2026 20:51:03 +0100
+Subject: [PATCH 56/56] clk: exynos5420: keep aclk333_432_gscl enabled
+
+sboot leaves the FIMC-Lite/3AA bus gate off and the GSC power domain cannot
+finish its first power-on without it (STATUS stuck at 6). Mark it critical
+like aclk300_gscl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/samsung/clk-exynos5420.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/samsung/clk-exynos5420.c b/drivers/clk/samsung/clk-exynos5420.c
+index a672dca28..12848983f 100644
+--- a/drivers/clk/samsung/clk-exynos5420.c
++++ b/drivers/clk/samsung/clk-exynos5420.c
+@@ -951,8 +951,12 @@ static const struct samsung_gate_clock exynos5x_gate_clks[] __initconst = {
+ 			GATE_BUS_TOP, 5, CLK_IS_CRITICAL, 0),
+ 	GATE(0, "aclk300_gscl", "mout_user_aclk300_gscl",
+ 			GATE_BUS_TOP, 6, CLK_IS_CRITICAL, 0),
++	/*
++	 * Critical like aclk300_gscl: sboot leaves it gated and the GSC power
++	 * domain (FIMC-Lite/3AA) cannot finish its first power-on without it.
++	 */
+ 	GATE(0, "aclk333_432_gscl", "mout_user_aclk333_432_gscl",
+-			GATE_BUS_TOP, 7, CLK_IGNORE_UNUSED, 0),
++			GATE_BUS_TOP, 7, CLK_IS_CRITICAL, 0),
+ 	GATE(0, "aclk333_432_isp", "mout_user_aclk333_432_isp",
+ 			GATE_BUS_TOP, 8, CLK_IS_CRITICAL, 0),
+ 	GATE(CLK_PCLK66_GPIO, "pclk66_gpio", "mout_user_pclk66_gpio",
+-- 
+2.53.0
+

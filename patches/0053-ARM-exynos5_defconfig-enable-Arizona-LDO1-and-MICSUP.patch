@@ -1,7 +1,7 @@
 From e783e6a5519c73398c86d2ed050cfd65f9aa3de7 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:14 +0100
-Subject: [PATCH 53/55] ARM: exynos5_defconfig: enable Arizona LDO1 and MICSUPP
+Subject: [PATCH 53/56] ARM: exynos5_defconfig: enable Arizona LDO1 and MICSUPP
  regulators
 
 Needed for the WM5102 internal LDO (LDOENA) on SM-T805/SM-P900.

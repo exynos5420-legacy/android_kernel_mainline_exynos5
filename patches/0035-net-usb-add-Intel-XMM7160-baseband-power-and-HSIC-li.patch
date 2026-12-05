@@ -1,7 +1,7 @@
 From 60853203a42068bcdf53c646ae22502cda73afe0 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 03:45:06 +0100
-Subject: [PATCH 35/55] net: usb: add Intel XMM7160 baseband power and HSIC
+Subject: [PATCH 35/56] net: usb: add Intel XMM7160 baseband power and HSIC
  link driver
 
 Power sequencing (PHONE_ON, CP_PMU_RST, RESET_REQ_N, PDA_ACTIVE) and HSIC

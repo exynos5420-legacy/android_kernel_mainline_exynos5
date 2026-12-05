@@ -1,7 +1,7 @@
 From 39bc503e2a7233411dbd6a88a457ce5e43c41459 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:14 +0100
-Subject: [PATCH 54/55] net: usb: xmm7160 / cdc-acm: XMM7160 IPC link and HSIC
+Subject: [PATCH 54/56] net: usb: xmm7160 / cdc-acm: XMM7160 IPC link and HSIC
  fixes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

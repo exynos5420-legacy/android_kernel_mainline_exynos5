@@ -1,7 +1,7 @@
 From 2e6663dfbfbf0a172500592a2f68e2fd86163364 Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Tue, 1 Dec 2026 23:48:15 +0100
-Subject: [PATCH 06/55] ARM: dts: samsung: exynos5420-v1a-wifi: add touchbutton
+Subject: [PATCH 06/56] ARM: dts: samsung: exynos5420-v1a-wifi: add touchbutton
  backlight LED
 
 The back/menu touchbutton LEDs are powered by MAX77802 LDO23

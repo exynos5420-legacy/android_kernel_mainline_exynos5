@@ -1,7 +1,7 @@
 From 2bb8c110f6ebe85db88a15edb29943ed7eb672a6 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:13 +0100
-Subject: [PATCH 51/55] Input: tm2-touchkey: LED name from DT label, retry LED
+Subject: [PATCH 51/56] Input: tm2-touchkey: LED name from DT label, retry LED
  commands
 
 Allow label = "button-backlight" so the Android lights HAL finds the LED, and

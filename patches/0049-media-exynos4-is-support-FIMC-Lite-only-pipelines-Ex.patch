@@ -1,7 +1,7 @@
 From b5b4a5bf13ef260b739923d7ea6f3603137289dd Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:13 +0100
-Subject: [PATCH 49/55] media: exynos4-is: support FIMC-Lite-only pipelines
+Subject: [PATCH 49/56] media: exynos4-is: support FIMC-Lite-only pipelines
  (Exynos5420)
 
 Skip the FIMC-Lite -> FIMC-IS link when there is no FIMC-IS and use the

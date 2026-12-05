@@ -1,7 +1,7 @@
 From 66299aeb15d892f9f6625faf83016449eedc9001 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 18:49:38 +0100
-Subject: [PATCH 41/55] drm/panel: s6tnmr7: smart dimming brightness; fimd: TE
+Subject: [PATCH 41/56] drm/panel: s6tnmr7: smart dimming brightness; fimd: TE
  as vblank source
 
 panel-samsung-s6tnmr7: port the vendor dynamic AID (gamma tables computed

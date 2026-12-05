@@ -1,7 +1,7 @@
 From 0d8f285bf2a4d55482a5423842e2b8a6e8b7132a Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:14 +0100
-Subject: [PATCH 55/55] ARM: dts: exynos5420-chagall-lte: BT, touchkeys, home
+Subject: [PATCH 55/56] ARM: dts: exynos5420-chagall-lte: BT, touchkeys, home
  key, audio, front camera
 
 - serial_0 uart-has-rtscts + BT pinctrl (BCM4354 answered no HCI_Reset)

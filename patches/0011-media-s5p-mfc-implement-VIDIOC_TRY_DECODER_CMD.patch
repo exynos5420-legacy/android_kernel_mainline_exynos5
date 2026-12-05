@@ -1,7 +1,7 @@
 From 22c135d404f9fd73c2c932cdc836bd582b8ae83e Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 05:14:54 +0100
-Subject: [PATCH 11/55] media: s5p-mfc: implement VIDIOC_TRY_DECODER_CMD
+Subject: [PATCH 11/56] media: s5p-mfc: implement VIDIOC_TRY_DECODER_CMD
 
 The V4L2 stateful decoder spec requires TRY_DECODER_CMD for drain
 support detection; userspace (v4l2_codec2) refuses the decoder without it.

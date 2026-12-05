@@ -1,7 +1,7 @@
 From 30d72d8bb477173de017e52b9ae45137aa6f6253 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 03:57:59 +0100
-Subject: [PATCH 38/55] ASoC: samsung: v1a_wm5102: add the modem voice link
+Subject: [PATCH 38/56] ASoC: samsung: v1a_wm5102: add the modem voice link
  (AIF2)
 
 With "samsung,modem-voice" the card gets a second link, dummy CPU <->

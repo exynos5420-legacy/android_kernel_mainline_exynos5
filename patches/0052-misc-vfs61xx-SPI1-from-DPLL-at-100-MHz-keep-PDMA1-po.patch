@@ -1,7 +1,7 @@
 From 5ab6bb7ffae7e15855e96fe2da07c470aecb78ef Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:13 +0100
-Subject: [PATCH 52/55] misc: vfs61xx: SPI1 from DPLL at 100 MHz, keep PDMA1
+Subject: [PATCH 52/56] misc: vfs61xx: SPI1 from DPLL at 100 MHz, keep PDMA1
  powered for the TZ
 
 mout_spi1 sat on the 24 MHz XTAL (1.2 MHz bus); reparent to DPLL like

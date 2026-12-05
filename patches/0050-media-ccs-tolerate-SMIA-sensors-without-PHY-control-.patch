@@ -1,7 +1,7 @@
 From 57f24d457e0234ae02e0912d58bff2d0dbeffdc9 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 20:28:13 +0100
-Subject: [PATCH 50/55] media: ccs: tolerate SMIA sensors without PHY control
+Subject: [PATCH 50/56] media: ccs: tolerate SMIA sensors without PHY control
  capability
 
 The S5K6B2 (SMIA 1.0) reports no PHY_CTRL_CAPABILITY; keep its default PHY

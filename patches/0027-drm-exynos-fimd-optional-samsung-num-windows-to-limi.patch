@@ -1,7 +1,7 @@
 From 671a29f54dcdf19394f38f76087dbf2d66a71d06 Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Thu, 3 Dec 2026 21:07:03 +0100
-Subject: [PATCH 27/55] drm/exynos: fimd: optional samsung,num-windows to limit
+Subject: [PATCH 27/56] drm/exynos: fimd: optional samsung,num-windows to limit
  planes
 
 Let a board limit how many FIMD hardware windows are exposed as DRM

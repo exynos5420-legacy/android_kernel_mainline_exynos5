@@ -1,7 +1,7 @@
 From 6efcae050009d54d08e1b649c8dd9fb1e965f2df Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Fri, 4 Dec 2026 19:04:21 +0100
-Subject: [PATCH 42/55] misc: mobicore: disable the NWd trace buffer (memory
+Subject: [PATCH 42/56] misc: mobicore: disable the NWd trace buffer (memory
  corruption)
 
 With MC_MEM_TRACES the secure world writes its trace log into a buffer

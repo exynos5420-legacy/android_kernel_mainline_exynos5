@@ -1,7 +1,7 @@
 From 107e935f24a96858996703a8009f107aaea50def Mon Sep 17 00:00:00 2001
 From: j0sh1x <aljoshua.hell@gmail.com>
 Date: Sat, 5 Dec 2026 00:08:26 +0100
-Subject: [PATCH 46/55] drm: SM-T805 display: continuous TE-paced refresh,
+Subject: [PATCH 46/56] drm: SM-T805 display: continuous TE-paced refresh,
  stock mDNIe, HS commands
 
 - exynos_drm_fimd (rgb-sw-trigger): start a SW-triggered frame on every TE

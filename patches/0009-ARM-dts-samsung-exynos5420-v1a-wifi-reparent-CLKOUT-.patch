@@ -1,7 +1,7 @@
 From 49f174ab111f999dc04cb313fa7724102b4750eb Mon Sep 17 00:00:00 2001
 From: J0SH1X <aljoshua.hell@gmail.com>
 Date: Wed, 2 Dec 2026 02:27:39 +0100
-Subject: [PATCH 09/55] ARM: dts: samsung: exynos5420-v1a-wifi: reparent CLKOUT
+Subject: [PATCH 09/56] ARM: dts: samsung: exynos5420-v1a-wifi: reparent CLKOUT
  (WM5102 MCLK1) to XXTI
 
 sboot leaves the PMU CLKOUT mux on another source, so the clock reads
